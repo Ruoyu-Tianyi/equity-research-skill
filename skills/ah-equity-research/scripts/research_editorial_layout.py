@@ -785,6 +785,8 @@ class ResearchEditorialLayout:
         p = target.add_paragraph(); p.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.LEFT
         p.paragraph_format.line_spacing = Pt(10.5); p.paragraph_format.space_after = Pt(6)
         p.paragraph_format.space_before = Pt(2); p.paragraph_format.keep_with_next = False
+        if self.theme.institutional and container is not None:
+            _border(p, "top", self.theme.rule, size=4, space=2)
         _font(p.add_run(text), size, self.theme.muted, east_asia=self.theme.body_east_asia)
         return p
 
@@ -888,7 +890,7 @@ class ResearchEditorialLayout:
                 if t.institutional:
                     if ri==0:
                         self._cell_rule(cell,'top',t.navy,8); self._cell_rule(cell,'bottom',t.navy,4)
-                    if ci in est_cols:
+                    if ci in est_cols and (ri == 0 or ri - 1 in subtotal_rows):
                         _replace(cell._tc.get_or_add_tcPr(),'shd',_element('shd',fill=t.pale))
                 elif ri==0:
                     self._cell_rule(cell,'top',t.rule,4); self._cell_rule(cell,'bottom',t.slate,4)

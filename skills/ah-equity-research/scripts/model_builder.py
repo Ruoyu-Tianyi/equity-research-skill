@@ -33,10 +33,26 @@ DRIVERS = [("revenue_growth", "收入增速"), ("gross_margin", "毛利率"), ("
 SCEN = ["中性", "乐观", "悲观"]
 
 
+DAY_DRIVERS = [("dso","应收账款周转天数"), ("dio","存货周转天数"), ("dpo","应付账款周转天数")]
+
+
+def drivers(inp):
+    from math import isfinite
+    scenarios = inp["scenarios"].values()
+    if not any(k in s for s in scenarios for k, _ in DAY_DRIVERS):
+        return DRIVERS
+    for s in scenarios:
+        for key, _ in DAY_DRIVERS:
+            values = s.get(key, [])
+            if len(values) != len(inp["years"]) or any(not isfinite(v) or v < 0 for v in values):
+                raise ValueError(f"{key}: provide one finite nonnegative value per forecast year")
+    return [item for item in DRIVERS if item[0] != "nwc_ratio"] + DAY_DRIVERS
+
+
 # ---------- python engine (the same arithmetic the formulas perform) ----------
 def compute(inp: dict, scenario: str = "中性") -> dict:
     b, n = inp["base"], len(inp["years"])
-    d = {k: (inp["scenarios"].get(scenario) or inp["scenarios"]["中性"])[k] for k, _ in DRIVERS}
+    d = {k: (inp["scenarios"].get(scenario) or inp["scenarios"]["中性"])[k] for k, _ in drivers(inp)}
     r_cash, payout = inp.get("interest_rate_on_cash", 0.0), inp.get("payout", 0.0)
     out = {k: [] for k in ("revenue", "gross_profit", "opex", "da", "ebit", "interest", "pbt", "tax", "net_income",
                            "capex", "nwc", "d_nwc", "cfo", "dividends", "cash", "ppe", "equity", "assets", "liab_equity", "fcff")}
@@ -45,7 +61,12 @@ def compute(inp: dict, scenario: str = "中性") -> dict:
         rev = rev * (1 + d["revenue_growth"][t]); gp = rev * d["gross_margin"][t]
         opex = rev * d["opex_ratio"][t]; da = rev * d["da_ratio"][t]; ebit = gp - opex - da
         it = cash * r_cash; pbt = ebit + it; tax = max(pbt, 0) * d["tax_rate"][t]; ni = pbt - tax
-        capex = rev * d["capex_ratio"][t]; new_nwc = rev * d["nwc_ratio"][t]; dn = new_nwc - nwc
+        capex = rev * d["capex_ratio"][t]
+        if "dso" in d:
+            new_nwc = (rev * d["dso"][t] + (rev - gp) * (d["dio"][t] - d["dpo"][t])) / 365
+        else:
+            new_nwc = rev * d["nwc_ratio"][t]
+        dn = new_nwc - nwc
         cfo = ni + da - dn; div = max(ni, 0) * payout
         cash = cash + cfo - capex - div; ppe = ppe + capex - da; nwc = new_nwc; eq = eq + ni - div
         assets = cash + nwc + ppe + b.get("other_assets", 0); le = b.get("debt", 0) + b.get("other_liabilities", 0) + eq
@@ -85,18 +106,19 @@ def write_xlsx(inp: dict, path: Path) -> None:
     A = wb.active; A.title = "假设"; header(A, f"{inp['company']}：经营与估值假设")
     A["A4"] = "情景开关（1 中性 / 2 乐观 / 3 悲观）"; A["B4"] = 1; A["B4"].font = BLUE
     r = 6; live = {}
-    for k, label in DRIVERS:
+    for k, label in drivers(inp):
+        fmt = "0.0" if (k, label) in DAY_DRIVERS else "0.0%"
         A.cell(r, 1, label).font = Font(bold=True); r += 1
         rows = {}
         for s in SCEN:
             vals = (inp["scenarios"].get(s) or inp["scenarios"]["中性"])[k]
             A.cell(r, 1, f"  {s}")
-            for t, v in enumerate(vals): c = A.cell(r, 3 + t, v); c.font = BLUE; c.number_format = "0.0%"
+            for t, v in enumerate(vals): c = A.cell(r, 3 + t, v); c.font = BLUE; c.number_format = fmt
             rows[s] = r; r += 1
         A.cell(r, 1, "  采用值").font = Font(bold=True)
         for t in range(n):
             c = A.cell(r, 3 + t, f"=CHOOSE($B$4,{col(t)}{rows['中性']},{col(t)}{rows['乐观']},{col(t)}{rows['悲观']})")
-            c.number_format = "0.0%"
+            c.number_format = fmt
         live[k] = r; r += 2
     dc = inp["dcf"]
     params = [("WACC", dc["wacc"], "0.00%"), ("永续增长率", dc["g"], "0.00%"), ("总股本", dc["shares"], "#,##0.00"),
@@ -133,7 +155,11 @@ def write_xlsx(inp: dict, path: Path) -> None:
     B["B7"] = "=SUM(B3:B6)"; B["B11"] = "=SUM(B8:B10)"
     for t in range(n):
         c, p = col(t), (col(t - 1) if t else "B")
-        f = {3: f"=现金流量表!{c}11", 4: f"=利润表!{c}3*{drv('nwc_ratio', t)}", 5: f"={p}5+现金流量表!{c}7*-1-利润表!{c}7",
+        if "dso" in live:
+            nwc_formula = f"=(利润表!{c}3*{drv('dso', t)}+利润表!{c}4*({drv('dio', t)}-{drv('dpo', t)}))/365"
+        else:
+            nwc_formula = f"=利润表!{c}3*{drv('nwc_ratio', t)}"
+        f = {3: f"=现金流量表!{c}11", 4: nwc_formula, 5: f"={p}5+现金流量表!{c}7*-1-利润表!{c}7",
              6: f"={p}6", 7: f"=SUM({c}3:{c}6)", 8: f"={p}8", 9: f"={p}9", 10: f"={p}10+利润表!{c}12+现金流量表!{c}8", 11: f"=SUM({c}8:{c}10)"}
         for rr, fm in f.items(): B[f"{c}{rr}"] = fm; B[f"{c}{rr}"].number_format = "#,##0.0"
     # 现金流量表
