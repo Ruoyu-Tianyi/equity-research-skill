@@ -1,5 +1,14 @@
 # 更新记录
 
+## v2.22.0 · 2026-12-03 · 封面防溢出排版修复与 Fabless 估值建模逻辑优化
+
+- **封面与图表排版修复**：
+  - `research_editorial_layout.py` & `build_report.py`：收紧封面左栏（评级框、公司资料、股价图 `height_cm=2.45`、DCF 估值摘要）与右栏（投资要点、财务指标表）垂直节奏，彻底修复封面左栏超出一页高度导致跨栏溢出、右栏大面积空白的重大排版缺陷。
+  - `chart_templates.py`：`combo` 双轴图在左右轴均含负值时自动对齐零刻度线；`valuation_methods.py`：`select_methods` 区分毛利率显著高于同业与低于同业的 `市销率` 适用性判断文案。
+- **估值建模逻辑与过程优化**：
+  - `fetch_financials.py`：为轻资产高成长/Fabless 公司（基期 `PPE/收入 < 0.8` 且预测期收入扩张 >2.5 倍）引入折旧摊销率与资本开支强度的规模摊薄衰减，消除“按小基数固定比例推演百亿收入导致假性重资产折旧/资本开支吞噬现金流”的估值严重偏低缺陷。
+  - `model_builder.py`：自动计算并输出当前股价隐含 WACC（`implied_wacc`）、终值年 EBIT 利润率与 ROIC；`validate_model()` 新增 `fabless_da_drift`（轻资产折旧率偏高告警）与 `large_price_gap`（>35% 偏离强制复核假设告警）。
+
 ## v2.21.0 · 2026-12-03 · 合规底稿机构级升级（截图自动嵌入、内外部超链接导航与 SAC 质控排版）
 
 - `build_compliance_workpaper.py`：

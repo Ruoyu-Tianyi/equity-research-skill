@@ -659,39 +659,40 @@ def build(spec: dict, base: Path, out: Path, draft=False, static_toc=None) -> di
     contact = {} if contact is False else (contact if isinstance(contact, dict) else load_contact())
     r.contact_block(contact)
     r.h2("公司资料")
-    r.table(["项目", "数值"], [[a, b] for a, b in cover.get("facts", [])], widths_cm=[2.0, 3.0], size=8.2)
-    r.source(cover.get("facts_source", "公司公告"))
+    r.table(["项目", "数值"], [[a, b] for a, b in cover.get("facts", [])], widths_cm=[2.0, 3.0], size=7.8)
+    sp_f = r.source(cover.get("facts_source", "公司公告"), size=7.5); sp_f.paragraph_format.space_after = Pt(2)
     if cover.get("price_chart"):
         r.h2(cover["price_chart"].get("heading", "股价走势"))
         pc = cover["price_chart"]
         if pc.get("data"):   # dense daily series from fetch_market_data.py
             md = json.loads((base / pc["data"]).read_text(encoding="utf-8"))
-            args = {"dates": md["dates"], "prices": md["close"], "name": meta["company"]}
+            args = {"dates": md["dates"], "prices": md["close"], "name": meta["company"],
+                    "height_cm": pc.get("height_cm", 2.45), "width_cm": 4.9}
             if pc.get("benchmark", True) and any(v is not None for v in md.get("benchmark_close", [])):
                 args.update(benchmark=md["benchmark_close"], benchmark_name=md.get("benchmark_name", "基准"))
             pc = dict(pc, chart={"template": "price_area", "args": args})
         elif pc.get("args"):
             pc = {"chart": {"template": "price_sparkline", "args": pc["args"]}}
         path = _resolve_image(pc, base, figdir, "cover_price", audits)
-        para = r.doc.add_paragraph(); para.paragraph_format.space_after = Pt(1)
+        para = r.doc.add_paragraph(); para.paragraph_format.space_after = Pt(0.5)
         para.paragraph_format.line_spacing = 1.0  # images must not inherit an exact line height
-        para.add_run().add_picture(str(path), width=Cm(5.0))
-        r.source(pc.get("source", "历史行情"))
+        para.add_run().add_picture(str(path), width=Cm(4.9))
+        sp_p = r.source(pc.get("source", "历史行情"), size=7.5); sp_p.paragraph_format.space_after = Pt(2)
     val = cover.get("valuation")
     if val:
         r.h2(val.get("heading", "估值摘要"))
-        m = r.doc.add_paragraph(); m.paragraph_format.line_spacing = Pt(17); m.paragraph_format.space_after = Pt(2)
+        m = r.doc.add_paragraph(); m.paragraph_format.line_spacing = Pt(13); m.paragraph_format.space_after = Pt(1)
         m.alignment = WD_ALIGN_PARAGRAPH.LEFT
-        _font(m.add_run(val.get("label", "基准价值") + "\n"), 8.5, t.navy, False, t.heading_east_asia)
-        _font(m.add_run(fmt_num(val["base_value"], val.get("digits", 2))), 17, t.navy, True, t.heading_east_asia)
-        _font(m.add_run(" " + val.get("unit", "元") + "\n"), 10, t.navy, True, t.heading_east_asia)
+        _font(m.add_run(val.get("label", "基准价值") + "\n"), 8.0, t.navy, False, t.heading_east_asia)
+        _font(m.add_run(fmt_num(val["base_value"], val.get("digits", 2))), 14.5, t.navy, True, t.heading_east_asia)
+        _font(m.add_run(" " + val.get("unit", "元") + "\n"), 9.5, t.navy, True, t.heading_east_asia)
         if val.get("price"):
             gap = val["base_value"] / val["price"] - 1
-            _font(m.add_run(f"当前股价 {fmt_num(val['price'], 2)} {val.get('unit', '元')}（{gap:+.0%}）" + ("\n" if val.get("lines") else "")), 8.8, t.slate, False, t.body_east_asia)
+            _font(m.add_run(f"当前股价 {fmt_num(val['price'], 2)} {val.get('unit', '元')}（{gap:+.0%}）" + ("\n" if val.get("lines") else "")), 8.2, t.slate, False, t.body_east_asia)
         lines = val.get("lines", [])
         for k, line in enumerate(lines):
-            _font(m.add_run(line + ("\n" if k < len(lines) - 1 else "")), 8.8, t.slate, False, t.body_east_asia)
-        r.source(val.get("source", "估值模型、团队分析"))
+            _font(m.add_run(line + ("\n" if k < len(lines) - 1 else "")), 8.0, t.slate, False, t.body_east_asia)
+        sp_v = r.source(val.get("source", "估值模型、团队分析"), size=7.5); sp_v.paragraph_format.space_after = Pt(2)
     if cover.get("performance"):
         pf = cover["performance"]
         if pf.get("data"):   # returns from fetch_market_data.py
@@ -714,14 +715,14 @@ def build(spec: dict, base: Path, out: Path, draft=False, static_toc=None) -> di
     r.cover_main(); r.h2("投资要点")
     bullets = r.theme.institutional
     for th in cover["theses"]:
-        r.paragraph(th["text"], lead=th.get("lead") or _lead(th["text"]), after=6, bullet=bullets)
+        r.paragraph(th["text"], lead=th.get("lead") or _lead(th["text"]), size=9.1, after=4.5, bullet=bullets)
     if cover.get("risks"):
-        r.paragraph("风险提示：" + cover["risks"], lead="风险提示：", after=6, bullet=bullets)
+        r.paragraph("风险提示：" + cover["risks"], lead="风险提示：", size=8.9, after=4.5, bullet=bullets)
     if cover.get("forecast"):
         f = cover["forecast"]
-        r.table(f["headers"], _table_rows(f), widths_cm=f.get("widths"), size=8.1,
+        r.table(f["headers"], _table_rows(f), widths_cm=f.get("widths"), size=7.8,
                 subtotal_rows=f.get("subtotal_rows", ()))
-        r.source(f.get("source", "估值模型、团队分析"))
+        r.source(f.get("source", "估值模型、团队分析"), size=7.5)
     r.end_cover()
     # ---- toc ----
     if spec.get("toc", True):

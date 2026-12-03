@@ -403,7 +403,15 @@ def combo(stem, categories, bars: dict, lines: dict, *, unit="", line_unit="%", 
         ax2.annotate(_fmt(vals[last], line_digits) + line_unit, (x[last], vals[last]), xytext=(0, 6),
                      textcoords="offset points", ha="center", va="bottom", fontsize=8, color=c, fontweight="bold",
                      bbox=dict(facecolor="white", edgecolor="none", pad=.6, alpha=.85), zorder=7)
-    lo2, hi2 = ax2.get_ylim(); ax2.set_ylim(min(0, lo2), hi2 + (hi2 - lo2) * .25)
+    lo2, hi2 = ax2.get_ylim()
+    lo1, hi1 = ax.get_ylim()
+    if lo1 < 0 and lo2 < 0 and hi1 > 0 and hi2 > 0:
+        # Align zero lines across both y-axes so negative values never plot above the opposite zero line
+        r_neg = max(abs(lo1) / hi1, abs(lo2) / hi2) * 1.12
+        ax.set_ylim(-hi1 * r_neg, hi1 * 1.12)
+        ax2.set_ylim(-hi2 * r_neg, hi2 * 1.22)
+    else:
+        ax2.set_ylim(min(0, lo2), hi2 + (hi2 - lo2) * .25)
     ax2.spines[["top", "left"]].set_visible(False); ax2.spines["right"].set_color("#C3C9D1")
     ax2.tick_params(axis="y", length=2, colors="#5E6573"); ax2.yaxis.set_major_locator(plt.MaxNLocator(4))
     ax2.text(1, 1.05, line_unit, transform=ax2.transAxes, ha="right", fontsize=8.5, color="#5E6573")

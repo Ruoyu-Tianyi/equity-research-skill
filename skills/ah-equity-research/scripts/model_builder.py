@@ -165,6 +165,24 @@ def compute(inp: dict, scenario: str = "中性") -> dict:
     ps, tvs, ev, tv_undisc = value(w0, g0)
     implied_exit_ebitda = tv_undisc / out["ebitda"][-1] if out["ebitda"][-1] > 0 else None
 
+    # Terminal ROIC & EBIT margin + Implied WACC at current market price
+    ic_last = out["nwc"][-1] + out["ppe"][-1] + b.get("other_assets", 0.0) - b.get("other_liabilities", 0.0)
+    nopat_last = out["ebit"][-1] * (1.0 - d["tax_rate"][-1])
+    terminal_roic = (nopat_last / ic_last) if ic_last > 0 else None
+    terminal_ebit_margin = (out["ebit"][-1] / out["revenue"][-1]) if out["revenue"][-1] > 0 else None
+    implied_wacc = None
+    mkt_price = dc.get("price")
+    if mkt_price and mkt_price > 0 and out["fcff"][-1] > 0:
+        lo_w, hi_w = g0 + 0.005, 0.30
+        if value(lo_w, g0)[0] >= mkt_price >= value(hi_w, g0)[0]:
+            for _ in range(45):
+                mid_w = 0.5 * (lo_w + hi_w)
+                if value(mid_w, g0)[0] > mkt_price:
+                    lo_w = mid_w
+                else:
+                    hi_w = mid_w
+            implied_wacc = round(0.5 * (lo_w + hi_w), 4)
+
     result: dict[str, Any] = dict(out)
     if use_segs:
         result["segment_revenues"] = seg_revs
@@ -177,6 +195,9 @@ def compute(inp: dict, scenario: str = "中性") -> dict:
         "per_share": ps,
         "tv_share": tvs,
         "implied_exit_ebitda": implied_exit_ebitda,
+        "implied_wacc": implied_wacc,
+        "terminal_ebit_margin": terminal_ebit_margin,
+        "terminal_roic": terminal_roic,
         "periods": per,
         "grid": [[value(w, g)[0] for g in dc.get("g_grid", [g0])] for w in dc.get("wacc_grid", [w0])],
     })
@@ -247,6 +268,22 @@ def validate_model(inp: dict, results: dict[str, dict]) -> list[dict]:
         if diff > 0.20:
             checks.append({"level": "warn", "code": "tv_method_divergence",
                            "message": f"永续增长法({base['per_share']:.2f})与退出倍数法({em_chk['per_share']:.2f})每股价值偏离 {diff:.1%}（>20%）"})
+
+    # Asset-light / fabless D&A overstatement guard
+    b0 = inp["base"]
+    if b0["revenue"] > 0 and base["revenue"][-1] / b0["revenue"] > 3.0 and b0["ppe"] / b0["revenue"] < 0.8:
+        if base_scen["da_ratio"][-1] > 0.05:
+            checks.append({"level": "warn", "code": "fabless_da_drift",
+                           "message": f"轻资产高成长公司收入扩张超3倍但末年折旧摊销率仍高达 {base_scen['da_ratio'][-1]:.1%}，请核对是否高估稳态折旧与资本开支"})
+
+    # Large market-price gap guard: force re-examination of assumptions before accepting >35% divergence
+    mkt_price = dc.get("price")
+    if mkt_price and mkt_price > 0 and base["per_share"] > 0:
+        gap_pct = base["per_share"] / mkt_price - 1.0
+        if abs(gap_pct) > 0.35:
+            iw = f"（现价隐含WACC {base['implied_wacc']:.2%}）" if base.get("implied_wacc") else ""
+            checks.append({"level": "warn", "code": "large_price_gap",
+                           "message": f"DCF每股价值({base['per_share']:.2f})较当前股价({mkt_price:.2f})偏离 {gap_pct:+.1%}{iw}，请复核D&A/CapEx规模效应、稳态利润率与WACC合理性"})
 
     meta = inp.get("assumptions_meta")
     if meta:

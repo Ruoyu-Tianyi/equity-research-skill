@@ -661,8 +661,20 @@ def seed_model_inputs(raw: dict, forecast_years: int = 5, consensus: dict | None
         if rev_t > 0:
             prev_abs_opex = max(prev_abs_opex, opex_base[-1] * rev_t)
 
+    # Asset-light / high-growth operating leverage on D&A and CapEx:
+    # For asset-light companies (base PPE/Rev < 0.8) whose revenue scales >2.5x, fixed D&A/CapEx %
+    # would overstate steady-state fabless depreciation & capex; fade smoothly toward maintenance intensity.
+    is_asset_light = (last.get("ppe", 0.0) / last["revenue"] < 0.80) if last["revenue"] > 0 else True
+    scale_mult = (exp_rev_path[-1] / last["revenue"]) if (exp_rev_path and last["revenue"] > 0) else 1.0
+    if is_asset_light and scale_mult > 2.5 and hist_da > 0.03:
+        da_target = round(max(0.024, min(hist_da, hist_da / (scale_mult ** 0.38))), 4)
+        da_base = [round(hist_da + (da_target - hist_da) * (i / max(forecast_years - 1, 1)), 4) for i in range(forecast_years)]
+    else:
+        da_base = [round(hist_da, 4)] * forecast_years
+
+    capex_target = max(da_base[-1] * 1.10, hist_capex * 0.45 if is_asset_light else hist_capex * 0.70)
     capex_base = [
-        round(hist_capex + (max(hist_da * 1.10, hist_capex * 0.7) - hist_capex) * (i / max(forecast_years - 1, 1)), 4)
+        round(hist_capex + (capex_target - hist_capex) * (i / max(forecast_years - 1, 1)), 4)
         for i in range(forecast_years)
     ]
 
@@ -676,7 +688,7 @@ def seed_model_inputs(raw: dict, forecast_years: int = 5, consensus: dict | None
             "revenue_growth": [round(x + g_shift, 4) for x in rev_growth_base],
             "gross_margin": [round(_clamp(hist_gm + gm_shift, 0.03, 0.92), 4)] * forecast_years,
             "opex_ratio": opex_arr,
-            "da_ratio": [round(hist_da, 4)] * forecast_years,
+            "da_ratio": list(da_base),
             "capex_ratio": list(capex_base),
             "tax_rate": [round(hist_tax, 4)] * forecast_years,
         }

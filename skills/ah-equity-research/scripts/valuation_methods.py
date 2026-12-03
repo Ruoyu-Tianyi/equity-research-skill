@@ -204,9 +204,14 @@ def select_methods(pf: dict) -> dict:
         "盈利稳定、倍数有意义" if pe_ok else "亏损或预测年市盈率过高（>60倍），倍数被增速主导，直接比较失真")
     put("peg", "medium" if (prof and g >= 20 and n >= 3) else "low",
         "盈利为正且高增长，用增速调整后与同业比较" if (prof and g >= 20 and n >= 3) else "需盈利为正、增速≥20%且有3家以上可比公司")
-    margin_gap = gm is not None and pgm is not None and gm - pgm > 15
-    put("ps", "low" if (prof and (margin_gap or g >= 30)) else "medium",
-        "公司盈利且毛利率显著高于同业或增速远高于同业，按收入倍数比较会低估" if (prof and (margin_gap or g >= 30)) else "亏损或利润失真时作为收入端参照")
+    margin_gap = gm is not None and pgm is not None and abs(gm - pgm) > 15
+    if prof and (margin_gap or g >= 30):
+        ps_why = (f"毛利率({gm:.0f}%)显著低于同业({pgm:.0f}%)，按收入倍数直接比较会高估"
+                  if (gm is not None and pgm is not None and gm < pgm - 15)
+                  else "公司盈利且毛利率显著高于同业或增速远高于同业，按收入倍数比较会低估")
+        put("ps", "low", ps_why)
+    else:
+        put("ps", "medium", "亏损或利润失真时作为收入端参照")
     put("ps_growth", "medium" if (g >= 20 and n >= 3 and not margin_gap) else "low",
         "高增长且同业毛利率接近，可用增长调整市销率" if (g >= 20 and n >= 3 and not margin_gap) else "毛利率差异大或样本不足，收入倍数不可比")
     put("ev_ebitda", "high" if (pf.get("asset_heavy") or pf.get("cyclical")) and prof else "low",

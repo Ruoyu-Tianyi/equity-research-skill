@@ -662,14 +662,15 @@ class ResearchEditorialLayout:
         if self._cover_phase:
             p.style = self.doc.styles['Normal']; p.paragraph_format.keep_with_next = True
             _replace(p._p.get_or_add_pPr(),'outlineLvl',_element('outlineLvl',val='9'))
-            for run in p.runs: _font(run, 10.5, self.theme.navy, True, self.theme.heading_east_asia)
-            p.paragraph_format.space_before = Pt(7); p.paragraph_format.space_after = Pt(4)
+            for run in p.runs: _font(run, 9.8 if self._cover_phase=='sidebar' else 10.5, self.theme.navy, True, self.theme.heading_east_asia)
+            p.paragraph_format.space_before = Pt(4 if self._cover_phase=='sidebar' else 6)
+            p.paragraph_format.space_after = Pt(2 if self._cover_phase=='sidebar' else 3.5)
             if self.theme.institutional:
                 if self._cover_phase=='sidebar':
-                    _panel(p,self.theme.pale,self.theme.navy); p.paragraph_format.line_spacing=Pt(17)
+                    _panel(p,self.theme.pale,self.theme.navy); p.paragraph_format.line_spacing=Pt(14)
                 else:
-                    p.paragraph_format.line_spacing=Pt(16); _border(p,'bottom',self.theme.navy,10,2)
-                    for run in p.runs:_font(run,11.5,self.theme.navy,True,self.theme.heading_east_asia)
+                    p.paragraph_format.line_spacing=Pt(15); _border(p,'bottom',self.theme.navy,10,2)
+                    for run in p.runs:_font(run,11.0,self.theme.navy,True,self.theme.heading_east_asia)
             elif self.theme.color_blocks:
                 dark=self._cover_phase=='main'
                 _panel(p,self.theme.navy if dark else self.theme.pale,None if dark else self.theme.gold)
