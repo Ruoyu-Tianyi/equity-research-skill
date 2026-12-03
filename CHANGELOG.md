@@ -1,5 +1,12 @@
 # 更新记录
 
+## v2.17.0 · 2026-12-03 · 自动化估值建模（历史取数、CAPM WACC、双终值与流水线桥接）
+
+- 新增 `scripts/fetch_financials.py`：支持 Tushare Pro（按公告日严格截止日过滤）与 `--from-json` 离线模式拉取 3–5 年历史三表并按中国会计准则归一化；计算 OLS/Blume 调整后 Beta 与 CAPM WACC；融合卖方一致预期并线性收敛至稳态增速；输出带 `assumptions_meta`（`fact` / `consensus` / `ai_estimate` / `user_override`）溯源标注的 `model-inputs.json`。
+- 升级 `scripts/model_builder.py`：新增多期历史实际数并排展示、有息负债利息支出与少数股东权益、动态 `WACC` 工作表（跨表绿字链接至 `假设` 与 `DCF`）、年中折现惯例（`mid_year`）、永续增长法 + 退出倍数法双终值交叉验证（互算隐含退出 EV/EBITDA 与隐含永续增长率）。
+- 新增 `validate_model()` 机构级审计检查、`--recalc`（Excel COM 全表重算、公式错误扫描与 Python/Excel 数值一致性核验）以及 `--emit-bridge` 自动生成 `model-map.json` 与 `valuation-inputs.draft.json` 接入 S1/S3 关卡。
+- 新增 `references/auto-modeling.md` 自动化建模规范。
+
 ## v2.16.0 · 营运资本周转与图表排版
 
 - 各显式情景可用 dso、dio、dpo 年度数组替代 nwc_ratio。按 365 天，以收入估算应收、以营业成本估算存货及应付。适用于这三项覆盖主要经营营运资本的公司。

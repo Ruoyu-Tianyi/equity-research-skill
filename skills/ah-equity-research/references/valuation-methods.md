@@ -41,9 +41,12 @@
 - 显性期末年增速与永续增长率差距超过15个百分点时提示增长断档，建议延长显性期或加入过渡期，并核对末年再投资是否与永续增长匹配。
 确有理由保留的提示在`acknowledge`写明理由。附录可用`consensus_range`图展示“一致预期区间、中位数与本报告预测”。
 
-## 无模型或独立复核时：三张表与DCF建模
+## 无模型或独立复核时：自动化三张表、WACC 与 DCF 建模
 
-`model_builder.py model-inputs.json --out 模型.xlsx`按驱动假设（收入增速、毛利率、费用率、折旧摊销、资本开支、营运资本、税率；中性／乐观／悲观三套）生成带公式的Excel：假设、利润表、资产负债表、现金流量表、DCF（含WACC×永续增长率敏感性）与检查表。蓝字为输入、黑字为公式，假设页的情景开关驱动全部报表；检查表逐年核对资产负债表平衡与现金勾稽。脚本同时用Python计算同一结果，可与Excel重算结果对照。短期流程仍以用户已有模型为准，生成的模型用于无模型的初步研究或对已有模型的独立复核，不替换原模型。
+完整规范见 [auto-modeling.md](auto-modeling.md)：
+1. `fetch_financials.py` 拉取 3–5 年截止日前历史年报、行情与相对基准的 1 年收益率（计算原始 Beta 与 Blume 调整后 Beta），结合可选的 `consensus.json` 与 `--overrides` 生成带来源标注（`fact` / `consensus` / `ai_estimate` / `user_override`）的 `model-inputs.json`。支持 `--from-json` 离线模式（适配港股与 Wind/iFinD 导出）。
+2. `model_builder.py model-inputs.json --out 模型.xlsx --recalc --emit-bridge support/` 生成带公式的 Excel：假设（含情景开关与来源标注）、可选 WACC（动态 CAPM 与资本结构权重）、利润表（含多期历史实际数与 EBITDA）、资产负债表（含少数股东权益）、现金流量表、DCF（支持年中折现、永续增长法主估值 + 隐含退出 EV/EBITDA、可选退出倍数法交叉验证 + 隐含永续增长率、WACC×g 敏感性网格）与检查表。
+3. `validate_model()` 自动执行全情景平衡、WACC/g 区间、终值占比、增长断档与再投资一致性检查；`--recalc` 调用 Excel 重算缓存并核验零公式错误与 Python/Excel 一致性；`--emit-bridge` 自动输出 `model-map.json` 与 `valuation-inputs.draft.json` 接入 S1/S3。短期流程仍以用户已有模型为准，生成的模型用于无模型的初步研究或对已有模型的独立复核，不替换原模型。
 
 ## 方法与计算口径
 
