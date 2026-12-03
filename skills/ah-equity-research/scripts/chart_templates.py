@@ -352,8 +352,12 @@ def price_area(stem, dates: list, prices: list, *, benchmark=None, benchmark_nam
     for i, d in enumerate(dates):
         m = str(d)[:6]
         if m not in seen: seen.add(m); months.append((i, f"{str(d)[2:4]}/{str(d)[4:6]}"))
-    if len(months) > 6: months = months[::max(1, len(months) // 5)]
+    max_ticks = 4 if width_cm <= 6.0 else 6
+    if len(months) > max_ticks:
+        idxs = sorted({round(k * (len(months) - 1) / (max_ticks - 1)) for k in range(max_ticks)})
+        months = [months[i] for i in idxs]
     ax.set_xticks([i for i, _ in months], [t for _, t in months]); ax.set_xlim(0, len(x) - 1 + max(1, len(x) * .02))
+    ax.tick_params(axis="x", labelsize=7.2)
     ax.spines[["top", "right", "left"]].set_visible(False); ax.tick_params(axis="y", length=0)
     ax.grid(axis="y", color="#E5EAEE", lw=.5); ax.set_axisbelow(True); ax.yaxis.set_major_locator(plt.MaxNLocator(4))
     if rebase:
@@ -375,12 +379,21 @@ def combo(stem, categories, bars: dict, lines: dict, *, unit="", line_unit="%", 
     n = len(bars); width = .62 if n == 1 else .8 / n
     for k, (name, vals) in enumerate(bars.items()):
         pos = x if n == 1 else [i - .4 + width * (k + .5) for i in x]
+        span_b = (max(vals) - min(min(vals), 0)) or 1.0
         for i, (p_, v) in enumerate(zip(pos, vals)):
             est = fi is not None and i >= fi
             ax.bar(p_, v, width, color=cs.PALETTE[k % 4], alpha=.55 if est else 1, zorder=2,
                    label=name if i == 0 else None, linewidth=0)
-            if n == 1: ax.text(p_, v, _fmt(v, digits), ha="center", va="bottom", fontsize=8)
+            if n == 1:
+                if v >= 0:
+                    ax.text(p_, v + span_b * 0.015, _fmt(v, digits), ha="center", va="bottom", fontsize=7.8)
+                else:
+                    ax.text(p_, v - span_b * 0.025, _fmt(v, digits), ha="center", va="top", fontsize=7.8)
     ax.set_xticks(x, categories); cs.style(ax, unit); _mark_forecast(ax, list(categories), forecast_from)
+    lo1, hi1 = ax.get_ylim()
+    if lo1 < 0:
+        ax.set_ylim(lo1 - (hi1 - lo1) * 0.14, hi1 + (hi1 - lo1) * 0.08)
+        ax.axhline(0, color="#8C939B", lw=0.6, zorder=1)
     ax2 = ax.twinx(); gold = _chart_opt("price_mark", "#C99A2E")
     for k, (name, vals) in enumerate(lines.items()):
         c = gold if k == 0 else ACCENTS["teal"]
@@ -521,17 +534,21 @@ def butterfly(stem, rows: list, *, names=("公司", "对手"), wide=False, heigh
     height_cm = height_cm or 1.4 + .82 * len(rows)
     fig, ax = _fig(wide, height_cm)
     ca, cb = cs.PALETTE[0], cs.PALETTE[1]
+    max_lab = max((sum(2 if ord(ch) > 127 else 1 for ch in str(m)) for m, _, _, _ in rows), default=8)
+    gap = max(0.58, min(1.05, 0.24 + 0.045 * max_lab))
+    bar_max = 0.86
     for i, (metric, a, b, u) in enumerate(rows):
         m = max(abs(a), abs(b)) or 1
         for v, side, c in ((a, -1, ca), (b, 1, cb)):
-            L = abs(v) / m * .86
-            ax.barh(i, side * L, left=side * .44, height=.5, color=c if v >= 0 else "white", edgecolor=c,
+            L = abs(v) / m * bar_max
+            ax.barh(i, side * L, left=side * gap, height=.5, color=c if v >= 0 else "white", edgecolor=c,
                     hatch=None if v >= 0 else "////", linewidth=.8, zorder=2)
-            ax.text(side * (.44 + L + .03), i, f"{_fmt(v, digits)}{u}", ha="left" if side > 0 else "right", va="center", fontsize=8)
-        ax.text(0, i, metric, ha="center", va="center", fontsize=8.2, color="#1E2328")
-    ax.text(-.44, -.85, names[0], ha="right", va="center", fontsize=8.5, color=ca, fontweight="bold")
-    ax.text(.44, -.85, names[1], ha="left", va="center", fontsize=8.5, color=cb, fontweight="bold")
-    ax.set_xlim(-1.75, 1.75); ax.set_ylim(len(rows) - .45, -1.25); ax.axis("off")
+            ax.text(side * (gap + L + .04), i, f"{_fmt(v, digits)}{u}", ha="left" if side > 0 else "right", va="center", fontsize=8)
+        ax.text(0, i, metric, ha="center", va="center", fontsize=8.0, color="#1E2328")
+    ax.text(-gap, -.85, names[0], ha="right", va="center", fontsize=8.5, color=ca, fontweight="bold")
+    ax.text(gap, -.85, names[1], ha="left", va="center", fontsize=8.5, color=cb, fontweight="bold")
+    xlim = gap + bar_max + 0.52
+    ax.set_xlim(-xlim, xlim); ax.set_ylim(len(rows) - .45, -1.25); ax.axis("off")
     return _save(fig, stem, wide)
 
 

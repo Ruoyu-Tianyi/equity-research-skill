@@ -819,7 +819,8 @@ def build(spec: dict, base: Path, out: Path, draft=False, static_toc=None) -> di
         elif ty == "method_table":       # method applicability (valuation_methods.select_methods)
             v = load_valuation(spec, base); sel = (v or {}).get("method_selection")
             if sel:
-                used = {sel["primary"]: "主方法"}
+                actual_primary = (v.get("primary") or {}).get("key") or (v.get("primary") or {}).get("calc") or sel["primary"]
+                used = {actual_primary: "主方法"}
                 for c in v.get("cross_checks", []):
                     if c.get("key"): used[c["key"]] = "交叉验证" if c.get("role", "cross_check") == "cross_check" else "参考"
                 lv = {"high": "高", "medium": "中", "low": "低"}

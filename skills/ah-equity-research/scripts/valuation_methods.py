@@ -280,7 +280,7 @@ def build(inp: dict, base: Path | None = None) -> dict:
     checks += [{**c, "method": p["method"]} for c in ck]
     mv = p.get("model_value", rng[1])
     tp = round(mv + sum(a["per_share"] for a in p.get("adjustments", [])), 2)
-    prim = {k: p[k] for k in ("method", "label", "reason", "basis", "adjustments") if k in p}
+    prim = {k: p[k] for k in ("method", "key", "label", "reason", "basis", "adjustments", "override_reason") if k in p}
     prim.update({"model_value": mv, "target_price": p.get("target_price", tp), "base": round(mv, 2),
                  "low": round(rng[0], 2), "high": round(rng[2], 2), "calc": calc, "detail": detail})
     ccs = []

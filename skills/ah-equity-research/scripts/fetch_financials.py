@@ -607,23 +607,59 @@ def seed_model_inputs(raw: dict, forecast_years: int = 5, consensus: dict | None
     else:
         blended_gm_path = [hist_gm] * forecast_years
 
-    # Consensus-implied operating leverage using the actual blended gross margin path
+    # Consensus-implied operating leverage using actual blended gross margin path,
+    # with an economic floor preventing irrational absolute OpEx collapse during growth years
+    # (and respecting latest FY1 YTD R&D actuals when available).
     opex_base: list[float] = []
     opex_sources: list[str] = []
+    # Compute expected annual revenue path for absolute OpEx floor checks
+    exp_rev_path: list[float] = []
+    if segments:
+        seg_c2 = {s["name"]: float(s["base_revenue"]) for s in segments}
+        for t in range(forecast_years):
+            tr = 0.0
+            for s in segments:
+                sr = seg_c2[s["name"]] * (1.0 + s["scenarios"]["中性"]["growth"][t])
+                seg_c2[s["name"]] = sr
+                tr += sr
+            exp_rev_path.append(tr)
+    else:
+        r_cur = last["revenue"]
+        for gr in rev_growth_base:
+            r_cur = r_cur * (1.0 + gr)
+            exp_rev_path.append(r_cur)
+
+    # Check if latest quarterly YTD belongs to FY1 (years[0])
+    fy1_yr = years[0].rstrip("E")
+    ytd_rd_floor = 0.0
+    for q in reversed(raw.get("quarterly") or []):
+        if str(q.get("end_date", "")).startswith(fy1_yr) and q.get("rd_exp", 0.0) > 0:
+            # Strip rough D&A share (~15%) from YTD R&D as a conservative floor for FY1 ex-D&A OpEx
+            ytd_rd_floor = float(q["rd_exp"]) * 0.90
+            break
+
+    prev_abs_opex = max(last.get("opex", 0.0), ytd_rd_floor)
     for idx, y_label in enumerate(years):
         y_key = y_label.rstrip("E")
         c_row = cons_by_yr.get(y_key, {})
         c_rev_yi = (c_row.get("revenue") or {}).get("median")
         c_np_yi = (c_row.get("net_profit") or {}).get("median")
+        rev_t = exp_rev_path[idx]
         if c_rev_yi is not None and c_np_yi is not None and float(c_rev_yi) > 0:
             cons_nm = float(c_np_yi) / float(c_rev_yi)
             implied_ebit_m = cons_nm / (1.0 - hist_tax) if cons_nm > 0 else cons_nm
-            implied_opex = _clamp(blended_gm_path[idx] - hist_da - implied_ebit_m, 0.03, 0.65)
+            implied_opex = _clamp(blended_gm_path[idx] - hist_da - implied_ebit_m, 0.05, 0.65)
+            # Enforce absolute OpEx continuity floor (>= 95% of prior year abs OpEx)
+            if rev_t > 0 and implied_opex * rev_t < prev_abs_opex * 0.95:
+                implied_opex = _clamp((prev_abs_opex * 0.98) / rev_t, 0.05, 0.65)
             opex_base.append(round(implied_opex, 4))
             opex_sources.append("consensus")
         else:
-            opex_base.append(round(opex_base[-1] if opex_base else hist_opex, 4))
+            prev_ratio = opex_base[-1] if opex_base else hist_opex
+            opex_base.append(round(prev_ratio, 4))
             opex_sources.append("ai_estimate")
+        if rev_t > 0:
+            prev_abs_opex = max(prev_abs_opex, opex_base[-1] * rev_t)
 
     capex_base = [
         round(hist_capex + (max(hist_da * 1.10, hist_capex * 0.7) - hist_capex) * (i / max(forecast_years - 1, 1)), 4)
