@@ -257,6 +257,21 @@ def gate_draft(sup: Path, spec_path: Path) -> Result:
         if any(w.get("match", "\0") in it["message"] for w in waivers if w.get("reason")):
             continue
         (r.err if it["level"] == "error" else r.warn)(f"行文：{it['where']} {it['message']}")
+    evp = sup / (spec.get("evidence_log") or "evidence-log.json")
+    if evp.exists():
+        r.use(evp)
+        ev = _load(evp)
+        cutoff = spec.get("meta", {}).get("cutoff_date") or ev.get("cutoff") or ""
+        valid_ids = set()
+        for item in ev.get("items") or []:
+            eid = item.get("id", "")
+            if eid: valid_ids.add(eid)
+            pub = str(item.get("published") or "")
+            if cutoff and pub and pub > cutoff:
+                r.err(f"合规底稿：证据 {eid} 发布日 {pub} 晚于研究截止日 {cutoff}")
+        unlinked = sum(1 for b in spec.get("body", []) if b.get("type") == "p" and not (b.get("evidence_ids") or b.get("source_ids")))
+        if unlinked:
+            r.warn(f"合规底稿：正文有 {unlinked} 段未绑定 evidence_ids（请同步补齐以生成1:1合规底稿）")
     return r
 
 
