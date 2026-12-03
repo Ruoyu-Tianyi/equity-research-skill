@@ -566,43 +566,62 @@ def seed_model_inputs(raw: dict, forecast_years: int = 5, consensus: dict | None
     else:
         opex_weights = None
 
-    # Revenue growth & consensus-implied operating leverage
+    # Seed segments first so consensus-implied OpEx uses segment-blended gross margin when segments exist
     cons_by_yr = (consensus or {}).get("consensus", {}).get("by_year", {}) if consensus else {}
     rev_growth_base: list[float] = []
     rev_sources: list[str] = []
-    opex_base: list[float] = []
-    opex_sources: list[str] = []
     prev_rev = last["revenue"]
     terminal_anchor = g + 0.015
     for idx, y_label in enumerate(years):
         y_key = y_label.rstrip("E")
         c_row = cons_by_yr.get(y_key, {})
         c_rev_yi = (c_row.get("revenue") or {}).get("median")
-        c_np_yi = (c_row.get("net_profit") or {}).get("median")
         if c_rev_yi is not None and prev_rev > 0:
             c_rev_mn = float(c_rev_yi) * 100.0
             gr = _clamp(c_rev_mn / prev_rev - 1.0, -0.30, 1.50)
             rev_growth_base.append(round(gr, 4))
             rev_sources.append("consensus")
             prev_rev = c_rev_mn
-            if c_np_yi is not None and c_rev_yi > 0:
-                cons_nm = float(c_np_yi) / float(c_rev_yi)
-                implied_ebit_m = cons_nm / (1.0 - hist_tax) if cons_nm > 0 else cons_nm
-                implied_opex = _clamp(hist_gm - hist_da - implied_ebit_m, 0.03, 0.65)
-                opex_base.append(round(implied_opex, 4))
-                opex_sources.append("consensus")
-            else:
-                opex_base.append(round(opex_base[-1] if opex_base else hist_opex, 4))
-                opex_sources.append("ai_estimate")
         else:
             start_g = rev_growth_base[-1] if rev_growth_base else hist_g
             rem = forecast_years - idx
-            # Smooth exponential-like fade toward terminal_anchor
             step_frac = 1.0 / max(rem, 1)
             gr = start_g + (terminal_anchor - start_g) * step_frac
             rev_growth_base.append(round(gr, 4))
             rev_sources.append("ai_estimate")
             prev_rev = prev_rev * (1.0 + gr)
+
+    segments = _seed_segments(raw.get("segments") or [], last["year"], rev_growth_base, forecast_years, g)
+    # Compute expected blended gross margin path (segment-blended if segments exist, else hist_gm)
+    blended_gm_path: list[float] = []
+    if segments:
+        seg_cur = {s["name"]: float(s["base_revenue"]) for s in segments}
+        for t in range(forecast_years):
+            tr, tgp = 0.0, 0.0
+            for s in segments:
+                sr = seg_cur[s["name"]] * (1.0 + s["scenarios"]["中性"]["growth"][t])
+                seg_cur[s["name"]] = sr
+                tr += sr
+                tgp += sr * s["scenarios"]["中性"]["gross_margin"][t]
+            blended_gm_path.append(tgp / tr if tr > 0 else hist_gm)
+    else:
+        blended_gm_path = [hist_gm] * forecast_years
+
+    # Consensus-implied operating leverage using the actual blended gross margin path
+    opex_base: list[float] = []
+    opex_sources: list[str] = []
+    for idx, y_label in enumerate(years):
+        y_key = y_label.rstrip("E")
+        c_row = cons_by_yr.get(y_key, {})
+        c_rev_yi = (c_row.get("revenue") or {}).get("median")
+        c_np_yi = (c_row.get("net_profit") or {}).get("median")
+        if c_rev_yi is not None and c_np_yi is not None and float(c_rev_yi) > 0:
+            cons_nm = float(c_np_yi) / float(c_rev_yi)
+            implied_ebit_m = cons_nm / (1.0 - hist_tax) if cons_nm > 0 else cons_nm
+            implied_opex = _clamp(blended_gm_path[idx] - hist_da - implied_ebit_m, 0.03, 0.65)
+            opex_base.append(round(implied_opex, 4))
+            opex_sources.append("consensus")
+        else:
             opex_base.append(round(opex_base[-1] if opex_base else hist_opex, 4))
             opex_sources.append("ai_estimate")
 
@@ -646,7 +665,6 @@ def seed_model_inputs(raw: dict, forecast_years: int = 5, consensus: dict | None
         "悲观": _make_scen(-0.03, -0.015, 0.005),
     }
 
-    segments = _seed_segments(raw.get("segments") or [], last["year"], rev_growth_base, forecast_years, g)
     wacc_build = build_wacc(raw.get("market", {}), last, hd, rf=rf, erp=erp, tax_rate=hist_tax)
     w0 = wacc_build["wacc"]
     wacc_grid = [round(max(w0 - 0.01, g + 0.015), 4), round(max(w0 - 0.005, g + 0.01), 4), round(w0, 4),
