@@ -4,20 +4,17 @@
     python model_builder.py model-inputs.json --out 估值模型.xlsx
            [--json values.json] [--recalc] [--emit-bridge support/]
 
-For companies without a usable model, or to rebuild a model independently as a check. Conventions follow the
-3-statement-model and dcf-model skills in Anthropic's open-source financial-services repository (Apache-2.0),
-adapted to Chinese reporting:
-- Blue font (#0000FF) = hardcoded input, Black (#000000) = same-sheet formula, Green (#008000) = cross-sheet link;
-- Dark-blue section bars, light-blue year headers;
-- Optional multi-year historical actuals (`history`) alongside explicit forecast years;
+Conventions follow institutional sell-side & Anthropic financial-services standards (Apache-2.0):
+- Blue (#0000FF) = input, Black (#000000) = same-sheet formula, Green (#008000) = cross-sheet link;
+- Optional `分部预测` sheet (`segments`): bottom-up revenue & gross profit by business line driving `利润表`;
+- Optional granular OpEx (`rd_ratio`, `sales_ratio`, `admin_ratio`, `surtax_ratio`) on `利润表`;
+- Optional multi-year historical actuals (`history`) alongside 5–10Y forecast years;
 - Optional CAPM `WACC` build-up sheet (`dcf.wacc_build`) dynamically linked to `假设` and `DCF`;
+- Explicit AR / Inventory / AP working-capital schedule on `资产负债表` when DSO/DIO/DPO is used;
+- Optional `财务比率` sheet with live growth, margin, ROE, ROIC, and cash-conversion formulas;
 - Scenario switch (1 中性 / 2 乐观 / 3 悲观) on `假设` drives every statement;
-- Dual Terminal Value: Perpetuity Growth (primary) + Implied Exit EV/EBITDA, plus optional Exit Multiple cross-check;
-- Automated `validate_model()` audit checks + optional `--recalc` (Excel COM) to populate formula caches and verify parity;
-- Optional `--emit-bridge <support_dir>` to auto-generate `model-map.json` and `valuation-inputs.draft.json` for S1/S3.
-
-opex_ratio excludes D&A; EBIT = gross profit - opex - D&A.
-Interest income/expense uses prior year's cash and debt (zero circularity).
+- Dual Terminal Value: Perpetuity Growth + Implied Exit EV/EBITDA, plus optional Exit Multiple cross-check;
+- Automated `validate_model()` audit checks + `--recalc` (Excel COM) + `--emit-bridge` (S1/S3).
 """
 from __future__ import annotations
 import argparse, json, math
@@ -26,20 +23,40 @@ from typing import Any
 
 DRIVERS = [("revenue_growth", "收入增速"), ("gross_margin", "毛利率"), ("opex_ratio", "期间费用率（不含折旧摊销）"),
            ("da_ratio", "折旧摊销/收入"), ("capex_ratio", "资本开支/收入"), ("nwc_ratio", "营运资本/收入"), ("tax_rate", "所得税率")]
+GRANULAR_OPEX = [("rd_ratio", "研发费用率（不含折旧摊销）"), ("sales_ratio", "销售费用率（不含折旧摊销）"),
+                 ("admin_ratio", "管理费用率（不含折旧摊销）"), ("surtax_ratio", "税金及附加/收入")]
 SCEN = ["中性", "乐观", "悲观"]
 DAY_DRIVERS = [("dso", "应收账款周转天数"), ("dio", "存货周转天数"), ("dpo", "应付账款周转天数")]
 
 
+def _has_granular_opex(inp: dict) -> bool:
+    s0 = inp["scenarios"]["中性"]
+    return all(k in s0 for k, _ in GRANULAR_OPEX)
+
+
+def _has_segments(inp: dict) -> bool:
+    segs = inp.get("segments")
+    return isinstance(segs, list) and len(segs) >= 2
+
+
 def drivers(inp: dict) -> list[tuple[str, str]]:
     scenarios = inp["scenarios"].values()
-    if not any(k in s for s in scenarios for k, _ in DAY_DRIVERS):
-        return DRIVERS
-    for s in scenarios:
-        for key, _ in DAY_DRIVERS:
-            values = s.get(key, [])
-            if len(values) != len(inp["years"]) or any(not math.isfinite(v) or v < 0 for v in values):
-                raise ValueError(f"{key}: provide one finite nonnegative value per forecast year")
-    return [item for item in DRIVERS if item[0] != "nwc_ratio"] + DAY_DRIVERS
+    use_days = any(k in s for s in scenarios for k, _ in DAY_DRIVERS)
+    if use_days:
+        for s in scenarios:
+            for key, _ in DAY_DRIVERS:
+                values = s.get(key, [])
+                if len(values) != len(inp["years"]) or any(not math.isfinite(v) or v < 0 for v in values):
+                    raise ValueError(f"{key}: provide one finite nonnegative value per forecast year")
+    base_list = [item for item in DRIVERS if not (use_days and item[0] == "nwc_ratio")]
+    if _has_segments(inp):
+        base_list = [item for item in base_list if item[0] not in ("revenue_growth", "gross_margin")]
+    if _has_granular_opex(inp):
+        idx = next(i for i, item in enumerate(base_list) if item[0] == "opex_ratio")
+        base_list = base_list[:idx] + GRANULAR_OPEX + base_list[idx + 1:]
+    if use_days:
+        base_list = base_list + DAY_DRIVERS
+    return base_list
 
 
 def _effective_wacc(inp: dict) -> float:
@@ -64,20 +81,43 @@ def _first_period(dc: dict) -> float:
 # ---------- python engine (the same arithmetic the formulas perform) ----------
 def compute(inp: dict, scenario: str = "中性") -> dict:
     b, n = inp["base"], len(inp["years"])
-    d = {k: (inp["scenarios"].get(scenario) or inp["scenarios"]["中性"])[k] for k, _ in drivers(inp)}
+    scen_dict = inp["scenarios"].get(scenario) or inp["scenarios"]["中性"]
+    d = {k: scen_dict[k] for k, _ in drivers(inp)}
+    use_segs = _has_segments(inp)
+    granular = _has_granular_opex(inp)
     r_cash = inp.get("interest_rate_on_cash", 0.0)
     r_debt = inp.get("interest_rate_on_debt", 0.0)
     payout = inp.get("payout", 0.0)
     debt = b.get("debt", 0.0)
     mi = b.get("minority_interest", 0.0)
+
     out = {k: [] for k in ("revenue", "gross_profit", "opex", "da", "ebit", "ebitda", "interest", "pbt", "tax",
-                           "net_income", "capex", "nwc", "d_nwc", "cfo", "dividends", "cash", "ppe", "equity",
-                           "assets", "liab_equity", "fcff")}
+                           "net_income", "capex", "ar", "inventory", "ap", "nwc", "d_nwc", "cfo", "dividends",
+                           "cash", "ppe", "equity", "assets", "liab_equity", "fcff")}
+    seg_revs: dict[str, list[float]] = {}
+    if use_segs:
+        seg_cur = {s["name"]: float(s["base_revenue"]) for s in inp["segments"]}
+        seg_revs = {s["name"]: [] for s in inp["segments"]}
     rev, cash, nwc, ppe, eq = b["revenue"], b["cash"], b["nwc"], b["ppe"], b["equity"]
     for t in range(n):
-        rev = rev * (1 + d["revenue_growth"][t])
-        gp = rev * d["gross_margin"][t]
-        opex = rev * d["opex_ratio"][t]
+        if use_segs:
+            tot_rev, tot_gp = 0.0, 0.0
+            for s in inp["segments"]:
+                sc_s = s["scenarios"].get(scenario) or s["scenarios"]["中性"]
+                sr = seg_cur[s["name"]] * (1.0 + sc_s["growth"][t])
+                seg_cur[s["name"]] = sr
+                seg_revs[s["name"]].append(sr)
+                tot_rev += sr
+                tot_gp += sr * sc_s["gross_margin"][t]
+            rev, gp = tot_rev, tot_gp
+        else:
+            rev = rev * (1.0 + d["revenue_growth"][t])
+            gp = rev * d["gross_margin"][t]
+        cogs = rev - gp
+        if granular:
+            opex = rev * (d["rd_ratio"][t] + d["sales_ratio"][t] + d["admin_ratio"][t] + d["surtax_ratio"][t])
+        else:
+            opex = rev * d["opex_ratio"][t]
         da = rev * d["da_ratio"][t]
         ebit = gp - opex - da
         ebitda = ebit + da
@@ -87,8 +127,12 @@ def compute(inp: dict, scenario: str = "中性") -> dict:
         ni = pbt - tax
         capex = rev * d["capex_ratio"][t]
         if "dso" in d:
-            new_nwc = (rev * d["dso"][t] + (rev - gp) * (d["dio"][t] - d["dpo"][t])) / 365.0
+            ar = rev * d["dso"][t] / 365.0
+            inv = cogs * d["dio"][t] / 365.0
+            ap = cogs * d["dpo"][t] / 365.0
+            new_nwc = ar + inv - ap
         else:
+            ar = inv = ap = 0.0
             new_nwc = rev * d["nwc_ratio"][t]
         dn = new_nwc - nwc
         cfo = ni + da - dn
@@ -100,8 +144,8 @@ def compute(inp: dict, scenario: str = "中性") -> dict:
         assets = cash + nwc + ppe + b.get("other_assets", 0.0)
         le = debt + mi + b.get("other_liabilities", 0.0) + eq
         fcff = ebit * (1.0 - d["tax_rate"][t]) + da - capex - dn
-        for k, v in zip(out, (rev, gp, opex, da, ebit, ebitda, net_int, pbt, tax, ni, capex, nwc, dn, cfo, div,
-                              cash, ppe, eq, assets, le, fcff)):
+        for k, v in zip(out, (rev, gp, opex, da, ebit, ebitda, net_int, pbt, tax, ni, capex, ar, inv, ap, nwc, dn,
+                              cfo, div, cash, ppe, eq, assets, le, fcff)):
             out[k].append(v)
 
     dc = inp["dcf"]
@@ -122,6 +166,8 @@ def compute(inp: dict, scenario: str = "中性") -> dict:
     implied_exit_ebitda = tv_undisc / out["ebitda"][-1] if out["ebitda"][-1] > 0 else None
 
     result: dict[str, Any] = dict(out)
+    if use_segs:
+        result["segment_revenues"] = seg_revs
     result.update({
         "wacc": w0,
         "g": g0,
@@ -135,7 +181,6 @@ def compute(inp: dict, scenario: str = "中性") -> dict:
         "grid": [[value(w, g)[0] for g in dc.get("g_grid", [g0])] for w in dc.get("wacc_grid", [w0])],
     })
 
-    # Optional Exit Multiple cross-check
     em = dc.get("exit_ebitda_multiple")
     if em is not None and out["ebitda"][-1] > 0:
         pv_explicit = sum(f / (1 + w0) ** p for f, p in zip(out["fcff"], per))
@@ -143,7 +188,6 @@ def compute(inp: dict, scenario: str = "中性") -> dict:
         tv_exit_pv = tv_exit / (1 + w0) ** per[-1]
         ev_exit = pv_explicit + tv_exit_pv
         ps_exit = (ev_exit + net_cash_adj) / dc["shares"]
-        # Implied perpetual growth from TV_exit = FCFF_n * (1 + g_imp) / (w0 - g_imp)
         fcff_last = out["fcff"][-1]
         g_imp = (tv_exit * w0 - fcff_last) / (tv_exit + fcff_last) if (tv_exit + fcff_last) != 0 else None
         result["exit_multiple_check"] = {
@@ -158,22 +202,19 @@ def compute(inp: dict, scenario: str = "中性") -> dict:
     return result
 
 
-# ---------- institutional validation checks (inspired by validate_dcf.py) ----------
+# ---------- institutional validation checks ----------
 def validate_model(inp: dict, results: dict[str, dict]) -> list[dict]:
-    """Run institutional sanity and accounting checks across all scenarios."""
     checks: list[dict] = []
     dc = inp["dcf"]
     base = results["中性"]
     w0, g0 = base["wacc"], base["g"]
 
-    # 1. Accounting balance & cash tie-out in every scenario
     for sname, res in results.items():
         gap = max(abs(a - b) for a, b in zip(res["assets"], res["liab_equity"]))
         if gap > 1e-4:
             checks.append({"level": "error", "code": "balance_gap",
                            "message": f"情景[{sname}]资产负债表不平，最大差额 {gap:.4f}"})
 
-    # 2. WACC & terminal growth sanity
     if w0 <= g0:
         checks.append({"level": "error", "code": "wacc_le_g",
                        "message": f"WACC ({w0:.2%}) 必须大于永续增长率 ({g0:.2%})"})
@@ -184,23 +225,22 @@ def validate_model(inp: dict, results: dict[str, dict]) -> list[dict]:
     if g0 > rf + 0.02:
         checks.append({"level": "warn", "code": "g_above_rf",
                        "message": f"永续增长率 ({g0:.2%}) 明显高于无风险利率 ({rf:.2%})，请说明长期名义增长依据"})
-
-    # 3. Terminal value dominance
     if base["tv_share"] > 0.75:
         checks.append({"level": "warn", "code": "tv_share_high",
                        "message": f"终值占企业价值 {base['tv_share']:.1%}（>75%），估值高度依赖远期假设"})
 
-    # 4. Growth cliff & steady-state reinvestment check
-    base_scen = inp["scenarios"]["中性"]
-    last_g = base_scen["revenue_growth"][-1]
+    # Effective last-year revenue growth
+    revs = base["revenue"]
+    last_g = (revs[-1] / revs[-2] - 1.0) if len(revs) >= 2 and revs[-2] > 0 else 0.0
     if last_g - g0 > 0.15:
         checks.append({"level": "warn", "code": "growth_cliff",
                        "message": f"显性期末年收入增速 {last_g:.1%} 与永续增长率 {g0:.1%} 存在明显断档，建议延长显性期或平滑收敛"})
+
+    base_scen = inp["scenarios"]["中性"]
     if g0 >= 0.02 and base_scen["capex_ratio"][-1] < base_scen["da_ratio"][-1] * 0.8:
         checks.append({"level": "warn", "code": "reinvestment_low",
                        "message": "末年资本开支显著低于折旧摊销但假设正永续增长，请核对稳态再投资一致性"})
 
-    # 5. Exit multiple vs perpetuity growth divergence
     em_chk = base.get("exit_multiple_check")
     if em_chk and base["per_share"] > 0:
         diff = abs(em_chk["per_share"] - base["per_share"]) / abs(base["per_share"])
@@ -208,7 +248,6 @@ def validate_model(inp: dict, results: dict[str, dict]) -> list[dict]:
             checks.append({"level": "warn", "code": "tv_method_divergence",
                            "message": f"永续增长法({base['per_share']:.2f})与退出倍数法({em_chk['per_share']:.2f})每股价值偏离 {diff:.1%}（>20%）"})
 
-    # 6. Assumption provenance reminder
     meta = inp.get("assumptions_meta")
     if meta:
         ai_keys = [k for k, v in meta.items() if isinstance(v, dict) and "ai_estimate" in str(v.get("source", ""))]
@@ -229,14 +268,14 @@ def write_xlsx(inp: dict, path: Path) -> None:
     yrs = inp["years"]
     u = inp.get("unit", "百万元")
     hist: list[dict] = inp.get("history") or []
-    # If history is provided, its last entry represents base_year; otherwise single base_year column in B.
+    use_segs = _has_segments(inp)
+    granular = _has_granular_opex(inp)
     has_hist = len(hist) > 1
-    hist_cols = len(hist) if has_hist else 1  # number of actual columns starting at col B (col index 2)
-    base_col_idx = 1 + hist_cols              # column index of base_year (2 if no multi-year history)
+    hist_cols = len(hist) if has_hist else 1
+    base_col_idx = 1 + hist_cols
     base_col = L(base_col_idx)
-    proj_start_idx = base_col_idx + 1         # first forecast column index (3 if no multi-year history)
+    proj_start_idx = base_col_idx + 1
     col = lambda t: L(proj_start_idx + t)
-    total_cols = proj_start_idx + n - 1
 
     BLUE = Font(color="0000FF")
     BLACK = Font(color="000000")
@@ -264,11 +303,11 @@ def write_xlsx(inp: dict, path: Path) -> None:
             ws.cell(row + 1, f_start + t, y).fill = HDR
         for c in range(1, end_c + 1):
             ws.cell(row + 1, c).font = BOLD
-        ws.column_dimensions["A"].width = 32
+        ws.column_dimensions["A"].width = 34
         for c in range(2, end_c + 1):
             ws.column_dimensions[L(c)].width = 12
 
-    # 1. 假设 sheet (always uses B for base, C.. for forecast years)
+    # 1. 假设 sheet
     A = wb.active
     A.title = "假设"
     header(A, f"{inp['company']}：经营与估值假设", include_history=False)
@@ -325,9 +364,10 @@ def write_xlsx(inp: dict, path: Path) -> None:
     A.cell(r + 1, 1, "基期资产负债（基期列）").font = BOLD
     r += 2
     basecell: dict[str, str] = {}
-    for k, label in (("revenue", "营业收入"), ("cash", "货币资金"), ("nwc", "营运资本"), ("ppe", "固定资产"),
-                     ("other_assets", "其他资产"), ("debt", "有息负债"), ("minority_interest", "少数股东权益"),
-                     ("other_liabilities", "其他负债"), ("equity", "股东权益")):
+    for k, label in (("revenue", "营业收入"), ("cash", "货币资金"), ("ar", "应收账款"), ("inventory", "存货"),
+                     ("ap", "应付账款"), ("nwc", "营运资本"), ("ppe", "固定资产"), ("other_assets", "其他资产"),
+                     ("debt", "有息负债"), ("minority_interest", "少数股东权益"), ("other_liabilities", "其他负债"),
+                     ("equity", "股东权益")):
         A.cell(r, 1, label)
         c = A.cell(r, 2, b.get(k, 0.0))
         c.font = BLUE
@@ -335,7 +375,6 @@ def write_xlsx(inp: dict, path: Path) -> None:
         basecell[k] = f"假设!$B${r}"
         r += 1
 
-    # Optional provenance table on 假设 sheet
     if inp.get("assumptions_meta"):
         r += 1
         A.cell(r, 1, "假设来源标注（fact / consensus / ai_estimate / user_override）").font = BOLD
@@ -349,7 +388,7 @@ def write_xlsx(inp: dict, path: Path) -> None:
 
     drv = lambda k, t: f"假设!{a_col(t)}{live[k]}"
 
-    # Optional WACC sheet (only added when wacc_build is present, preserving legacy sheetnames otherwise)
+    # Optional WACC sheet
     if wacc_build:
         W = wb.create_sheet("WACC")
         W.cell(1, 1, f"{inp['company']}：加权平均资本成本（WACC）测算").font = Font(color="FFFFFF", bold=True)
@@ -357,7 +396,7 @@ def write_xlsx(inp: dict, path: Path) -> None:
             W.cell(1, ci).fill = SEC
         W.column_dimensions["A"].width = 30
         W.column_dimensions["B"].width = 16
-        W.column_dimensions["C"].width = 36
+        W.column_dimensions["C"].width = 38
         wrows = [
             (3, "无风险利率（Rf）", wacc_build["rf"], "0.00%", "10年期国债收益率"),
             (4, "调整后 Beta", wacc_build["beta"], "0.000", f"Blume调整（原始Beta={wacc_build.get('beta_raw', wacc_build['beta'])}）"),
@@ -381,59 +420,199 @@ def write_xlsx(inp: dict, path: Path) -> None:
             c.number_format = fmt
             W.cell(rr, 3, note).font = Font(color="595959", size=9)
 
-    # 2. 利润表
+    # Optional 分部预测 sheet
+    seg_tot_rev_row = seg_tot_gp_row = None
+    if use_segs:
+        S = wb.create_sheet("分部预测")
+        header(S, f"{inp['company']}：分业务收入与毛利拆解", include_history=True)
+        sr = 3
+        rev_rows, gp_rows = [], []
+        for seg in inp["segments"]:
+            S.cell(sr, 1, f"【{seg['name']}】").font = BOLD
+            sr += 1
+            # Growth scenario rows (3 scenarios + chosen)
+            g_rows = {}
+            for sname in SCEN:
+                vals = (seg["scenarios"].get(sname) or seg["scenarios"]["中性"])["growth"]
+                S.cell(sr, 1, f"  收入增速（{sname}）")
+                for t, v in enumerate(vals):
+                    c = S.cell(sr, proj_start_idx + t, v)
+                    c.font = BLUE
+                    c.number_format = "0.0%"
+                g_rows[sname] = sr
+                sr += 1
+            g_live = sr
+            S.cell(sr, 1, "  采用增速").font = BOLD
+            for t in range(n):
+                cc = col(t)
+                c = S.cell(sr, proj_start_idx + t, f"=CHOOSE(假设!$B$4,{cc}{g_rows['中性']},{cc}{g_rows['乐观']},{cc}{g_rows['悲观']})")
+                c.number_format = "0.0%"
+            sr += 1
+            # Revenue row
+            r_row = sr
+            rev_rows.append(r_row)
+            S.cell(r_row, 1, f"  {seg['name']}：收入").font = BOLD
+            if has_hist:
+                for idx, h in enumerate(hist):
+                    hc = L(2 + idx)
+                    S[f"{hc}{r_row}"] = seg.get("history", {}).get(h["year"], {}).get("revenue", 0.0)
+                    S[f"{hc}{r_row}"].font = BLUE
+                    S[f"{hc}{r_row}"].number_format = "#,##0.0"
+            else:
+                S[f"B{r_row}"] = seg["base_revenue"]
+                S[f"B{r_row}"].font = BLUE
+                S[f"B{r_row}"].number_format = "#,##0.0"
+            for t in range(n):
+                cc, pp = col(t), (col(t - 1) if t else base_col)
+                S[f"{cc}{r_row}"] = f"={pp}{r_row}*(1+{cc}{g_live})"
+                S[f"{cc}{r_row}"].number_format = "#,##0.0"
+            sr += 1
+            # Gross margin scenario rows
+            gm_rows = {}
+            for sname in SCEN:
+                vals = (seg["scenarios"].get(sname) or seg["scenarios"]["中性"])["gross_margin"]
+                S.cell(sr, 1, f"  毛利率（{sname}）")
+                for t, v in enumerate(vals):
+                    c = S.cell(sr, proj_start_idx + t, v)
+                    c.font = BLUE
+                    c.number_format = "0.0%"
+                gm_rows[sname] = sr
+                sr += 1
+            gm_live = sr
+            S.cell(sr, 1, "  采用毛利率").font = BOLD
+            if has_hist:
+                for idx, h in enumerate(hist):
+                    hc = L(2 + idx)
+                    S[f"{hc}{gm_live}"] = seg.get("history", {}).get(h["year"], {}).get("gross_margin", 0.0)
+                    S[f"{hc}{gm_live}"].font = BLUE
+                    S[f"{hc}{gm_live}"].number_format = "0.0%"
+            for t in range(n):
+                cc = col(t)
+                c = S.cell(sr, proj_start_idx + t, f"=CHOOSE(假设!$B$4,{cc}{gm_rows['中性']},{cc}{gm_rows['乐观']},{cc}{gm_rows['悲观']})")
+                c.number_format = "0.0%"
+            sr += 1
+            # Gross profit row
+            gp_row = sr
+            gp_rows.append(gp_row)
+            S.cell(gp_row, 1, f"  {seg['name']}：毛利")
+            if has_hist:
+                for idx in range(len(hist)):
+                    hc = L(2 + idx)
+                    S[f"{hc}{gp_row}"] = f"={hc}{r_row}*{hc}{gm_live}"
+                    S[f"{hc}{gp_row}"].number_format = "#,##0.0"
+            for t in range(n):
+                cc = col(t)
+                S[f"{cc}{gp_row}"] = f"={cc}{r_row}*{cc}{gm_live}"
+                S[f"{cc}{gp_row}"].number_format = "#,##0.0"
+            sr += 2
+
+        seg_tot_rev_row = sr
+        seg_tot_gp_row = sr + 1
+        S.cell(seg_tot_rev_row, 1, "分部营业收入合计").font = BOLD
+        S.cell(seg_tot_gp_row, 1, "分部毛利合计").font = BOLD
+        S.cell(sr + 2, 1, "综合毛利率").font = BOLD
+        all_cols = [L(2 + idx) for idx in range(hist_cols)] + [col(t) for t in range(n)]
+        for cc in all_cols:
+            S[f"{cc}{seg_tot_rev_row}"] = "=" + "+".join(f"{cc}{rr}" for rr in rev_rows)
+            S[f"{cc}{seg_tot_rev_row}"].font = BOLD
+            S[f"{cc}{seg_tot_rev_row}"].number_format = "#,##0.0"
+            S[f"{cc}{seg_tot_gp_row}"] = "=" + "+".join(f"{cc}{rr}" for rr in gp_rows)
+            S[f"{cc}{seg_tot_gp_row}"].font = BOLD
+            S[f"{cc}{seg_tot_gp_row}"].number_format = "#,##0.0"
+            S[f"{cc}{sr + 2}"] = f"=IF({cc}{seg_tot_rev_row}>0,{cc}{seg_tot_gp_row}/{cc}{seg_tot_rev_row},0)"
+            S[f"{cc}{sr + 2}"].number_format = "0.0%"
+
+    # 2. 利润表 (row layout adapts cleanly when granular OpEx is enabled)
     I = wb.create_sheet("利润表")
     header(I, "利润表", include_history=True)
-    rows_i = ["营业收入", "营业成本", "毛利", "期间费用（不含折旧摊销）", "折旧摊销", "息税前利润",
-              "净利息收支", "利润总额", "所得税", "净利润", "EBITDA"]
-    for k, lab in enumerate(rows_i):
-        I.cell(3 + k, 1, lab).font = BOLD if lab in ("营业收入", "毛利", "息税前利润", "净利润", "EBITDA") else BLACK
+    if granular:
+        rows_i = ["营业收入", "营业成本", "毛利", "研发费用（不含折旧摊销）", "销售费用（不含折旧摊销）",
+                  "管理费用（不含折旧摊销）", "税金及附加", "折旧摊销", "息税前利润", "净利息收支",
+                  "利润总额", "所得税", "净利润", "EBITDA"]
+        r_rev, r_cogs, r_gp, r_rd, r_sl, r_ad, r_st, r_da, r_ebit, r_int, r_pbt, r_tax, r_ni, r_ebitda = range(3, 17)
+    else:
+        rows_i = ["营业收入", "营业成本", "毛利", "期间费用（不含折旧摊销）", "折旧摊销", "息税前利润",
+                  "净利息收支", "利润总额", "所得税", "净利润", "EBITDA"]
+        r_rev, r_cogs, r_gp, r_opex, r_da, r_ebit, r_int, r_pbt, r_tax, r_ni, r_ebitda = range(3, 14)
+
+    for idx_r, lab in enumerate(rows_i):
+        I.cell(3 + idx_r, 1, lab).font = BOLD if lab in ("营业收入", "毛利", "息税前利润", "净利润", "EBITDA") else BLACK
+
     if has_hist:
         for idx, h in enumerate(hist):
             hc = L(2 + idx)
-            vals = {3: h["revenue"], 4: h.get("cogs", h["revenue"] - h.get("gross_profit", 0.0)),
-                    5: f"={hc}3-{hc}4", 6: h.get("opex", 0.0), 7: h.get("da", 0.0),
-                    8: f"={hc}5-{hc}6-{hc}7",
-                    9: h.get("interest_income", 0.0) - h.get("interest_expense", 0.0),
-                    10: h.get("pbt", 0.0), 11: h.get("tax", 0.0),
-                    12: h.get("net_income_parent", h.get("net_income", 0.0)),
-                    13: f"={hc}8+{hc}7"}
+            vals = {
+                r_rev: h["revenue"],
+                r_cogs: h.get("cogs", h["revenue"] - h.get("gross_profit", 0.0)),
+                r_gp: f"={hc}{r_rev}-{hc}{r_cogs}",
+                r_da: h.get("da", 0.0),
+                r_int: h.get("interest_income", 0.0) - h.get("interest_expense", 0.0),
+                r_pbt: h.get("pbt", 0.0),
+                r_tax: h.get("tax", 0.0),
+                r_ni: h.get("net_income_parent", h.get("net_income", 0.0)),
+                r_ebitda: f"={hc}{r_ebit}+{hc}{r_da}",
+            }
+            if granular:
+                vals.update({r_rd: h.get("rd_exp", 0.0), r_sl: h.get("sales_exp", 0.0),
+                             r_ad: h.get("admin_exp", 0.0), r_st: h.get("surtax", 0.0),
+                             r_ebit: f"={hc}{r_gp}-SUM({hc}{r_rd}:{hc}{r_st})-{hc}{r_da}"})
+            else:
+                vals.update({r_opex: h.get("opex", 0.0), r_ebit: f"={hc}{r_gp}-{hc}{r_opex}-{hc}{r_da}"})
             for rr, val in vals.items():
                 cell = I[f"{hc}{rr}"]
                 cell.value = val
                 cell.font = BLACK if (isinstance(val, str) and val.startswith("=")) else BLUE
                 cell.number_format = "#,##0.0"
     else:
-        I["B3"] = f"={basecell['revenue']}"
-        I["B3"].font = GREEN
-        I["B3"].number_format = "#,##0.0"
+        I[f"B{r_rev}"] = f"={basecell['revenue']}"
+        I[f"B{r_rev}"].font = GREEN
+        I[f"B{r_rev}"].number_format = "#,##0.0"
 
     for t in range(n):
         c, p = col(t), (col(t - 1) if t else base_col)
         f = {
-            3: f"={p}3*(1+{drv('revenue_growth', t)})",
-            4: f"={c}3-{c}5",
-            5: f"={c}3*{drv('gross_margin', t)}",
-            6: f"={c}3*{drv('opex_ratio', t)}",
-            7: f"={c}3*{drv('da_ratio', t)}",
-            8: f"={c}5-{c}6-{c}7",
-            9: f"=资产负债表!{p}3*{prm['现金利息收益率']}-资产负债表!{p}8*{prm['有息负债利率']}",
-            10: f"={c}8+{c}9",
-            11: f"=MAX({c}10,0)*{drv('tax_rate', t)}",
-            12: f"={c}10-{c}11",
-            13: f"={c}8+{c}7",
+            r_rev: f"=分部预测!{c}{seg_tot_rev_row}" if use_segs else f"={p}{r_rev}*(1+{drv('revenue_growth', t)})",
+            r_gp: f"=分部预测!{c}{seg_tot_gp_row}" if use_segs else f"={c}{r_rev}*{drv('gross_margin', t)}",
+            r_cogs: f"={c}{r_rev}-{c}{r_gp}",
+            r_da: f"={c}{r_rev}*{drv('da_ratio', t)}",
+            r_int: f"=资产负债表!{p}3*{prm['现金利息收益率']}-资产负债表!{p}8*{prm['有息负债利率']}",
+            r_pbt: f"={c}{r_ebit}+{c}{r_int}",
+            r_tax: f"=MAX({c}{r_pbt},0)*{drv('tax_rate', t)}",
+            r_ni: f"={c}{r_pbt}-{c}{r_tax}",
+            r_ebitda: f"={c}{r_ebit}+{c}{r_da}",
         }
+        if granular:
+            f.update({
+                r_rd: f"={c}{r_rev}*{drv('rd_ratio', t)}",
+                r_sl: f"={c}{r_rev}*{drv('sales_ratio', t)}",
+                r_ad: f"={c}{r_rev}*{drv('admin_ratio', t)}",
+                r_st: f"={c}{r_rev}*{drv('surtax_ratio', t)}",
+                r_ebit: f"={c}{r_gp}-SUM({c}{r_rd}:{c}{r_st})-{c}{r_da}",
+            })
+        else:
+            f.update({
+                r_opex: f"={c}{r_rev}*{drv('opex_ratio', t)}",
+                r_ebit: f"={c}{r_gp}-{c}{r_opex}-{c}{r_da}",
+            })
         for rr, fm in f.items():
             I[f"{c}{rr}"] = fm
+            I[f"{c}{rr}"].font = GREEN if (use_segs and rr in (r_rev, r_gp)) else BLACK
             I[f"{c}{rr}"].number_format = "#,##0.0"
 
-    # 3. 资产负债表
+    # 3. 资产负债表 (rows 3-12 invariant; optional WC detail in rows 14-17 when DSO/DIO/DPO active)
     B = wb.create_sheet("资产负债表")
     header(B, "资产负债表", include_history=True)
-    rows_b = ["货币资金", "营运资本", "固定资产", "其他资产", "资产合计",
+    rows_b = ["货币资金", "营运资本", "固定资产与无形资产", "其他资产", "资产合计",
               "有息负债", "少数股东权益", "其他负债", "股东权益", "负债与权益合计"]
     for k, lab in enumerate(rows_b):
         B.cell(3 + k, 1, lab).font = BOLD if lab in ("资产合计", "负债与权益合计") else BLACK
+
+    use_wc_detail = "dso" in live
+    if use_wc_detail:
+        B.cell(14, 1, "附：营运资本明细（按周转天数）").font = BOLD
+        B.cell(15, 1, "  应收账款（DSO）")
+        B.cell(16, 1, "  存货（DIO）")
+        B.cell(17, 1, "  应付账款（DPO）")
 
     if has_hist:
         for idx, h in enumerate(hist):
@@ -448,6 +627,11 @@ def write_xlsx(inp: dict, path: Path) -> None:
             B[f"{hc}7"].number_format = "#,##0.0"
             B[f"{hc}12"] = f"=SUM({hc}8:{hc}11)"
             B[f"{hc}12"].number_format = "#,##0.0"
+            if use_wc_detail:
+                for rr, key in ((15, "ar"), (16, "inventory"), (17, "ap")):
+                    B[f"{hc}{rr}"] = f"={basecell[key]}" if is_base else h.get(key, 0.0)
+                    B[f"{hc}{rr}"].font = GREEN if is_base else BLUE
+                    B[f"{hc}{rr}"].number_format = "#,##0.0"
     else:
         for rr, key in ((3, "cash"), (4, "nwc"), (5, "ppe"), (6, "other_assets"),
                         (8, "debt"), (9, "minority_interest"), (10, "other_liabilities"), (11, "equity")):
@@ -456,23 +640,33 @@ def write_xlsx(inp: dict, path: Path) -> None:
             B[f"B{rr}"].number_format = "#,##0.0"
         B["B7"] = "=SUM(B3:B6)"
         B["B12"] = "=SUM(B8:B11)"
+        if use_wc_detail:
+            for rr, key in ((15, "ar"), (16, "inventory"), (17, "ap")):
+                B[f"B{rr}"] = f"={basecell[key]}"
+                B[f"B{rr}"].font = GREEN
+                B[f"B{rr}"].number_format = "#,##0.0"
 
     for t in range(n):
         c, p = col(t), (col(t - 1) if t else base_col)
-        if "dso" in live:
-            nwc_formula = f"=(利润表!{c}3*{drv('dso', t)}+利润表!{c}4*({drv('dio', t)}-{drv('dpo', t)}))/365"
+        if use_wc_detail:
+            B[f"{c}15"] = f"=利润表!{c}{r_rev}*{drv('dso', t)}/365"
+            B[f"{c}16"] = f"=利润表!{c}{r_cogs}*{drv('dio', t)}/365"
+            B[f"{c}17"] = f"=利润表!{c}{r_cogs}*{drv('dpo', t)}/365"
+            for rr in (15, 16, 17):
+                B[f"{c}{rr}"].number_format = "#,##0.0"
+            nwc_formula = f"={c}15+{c}16-{c}17"
         else:
-            nwc_formula = f"=利润表!{c}3*{drv('nwc_ratio', t)}"
+            nwc_formula = f"=利润表!{c}{r_rev}*{drv('nwc_ratio', t)}"
         f = {
             3: f"=现金流量表!{c}11",
             4: nwc_formula,
-            5: f"={p}5+现金流量表!{c}7*-1-利润表!{c}7",
+            5: f"={p}5+现金流量表!{c}7*-1-利润表!{c}{r_da}",
             6: f"={p}6",
             7: f"=SUM({c}3:{c}6)",
             8: f"={p}8",
             9: f"={p}9",
             10: f"={p}10",
-            11: f"={p}11+利润表!{c}12+现金流量表!{c}8",
+            11: f"={p}11+利润表!{c}{r_ni}+现金流量表!{c}8",
             12: f"=SUM({c}8:{c}11)",
         }
         for rr, fm in f.items():
@@ -499,11 +693,11 @@ def write_xlsx(inp: dict, path: Path) -> None:
     for t in range(n):
         c, p = col(t), (col(t - 1) if t else base_col)
         f = {
-            3: f"=利润表!{c}12",
-            4: f"=利润表!{c}7",
+            3: f"=利润表!{c}{r_ni}",
+            4: f"=利润表!{c}{r_da}",
             5: f"=-(资产负债表!{c}4-资产负债表!{p}4)",
             6: f"=SUM({c}3:{c}5)",
-            7: f"=-利润表!{c}3*{drv('capex_ratio', t)}",
+            7: f"=-利润表!{c}{r_rev}*{drv('capex_ratio', t)}",
             8: f"=-MAX({c}3,0)*{prm['分红率']}",
             10: f"=资产负债表!{p}3",
             11: f"={c}10+{c}6+{c}7+{c}8",
@@ -512,7 +706,7 @@ def write_xlsx(inp: dict, path: Path) -> None:
             C[f"{c}{rr}"] = fm
             C[f"{c}{rr}"].number_format = "#,##0.0"
 
-    # 5. DCF (always uses C.. for forecast years so B12:B20 stays fixed!)
+    # 5. DCF (always keeps B12:B20 invariant!)
     D = wb.create_sheet("DCF")
     header(D, "现金流折现估值（FCFF）", include_history=False)
     d_col = lambda t: L(3 + t)
@@ -521,10 +715,10 @@ def write_xlsx(inp: dict, path: Path) -> None:
         D.cell(rr, 1, lab).font = BOLD if rr in (7, 10) else BLACK
     for t in range(n):
         dc_c = d_col(t)
-        src_c = col(t)  # projection column on 利润表 / 现金流量表
+        src_c = col(t)
         f = {
-            3: f"=利润表!{src_c}8*(1-{drv('tax_rate', t)})",
-            4: f"=利润表!{src_c}7",
+            3: f"=利润表!{src_c}{r_ebit}*(1-{drv('tax_rate', t)})",
+            4: f"=利润表!{src_c}{r_da}",
             5: f"=现金流量表!{src_c}7",
             6: f"=现金流量表!{src_c}5",
             7: f"=SUM({dc_c}3:{dc_c}6)",
@@ -547,7 +741,7 @@ def write_xlsx(inp: dict, path: Path) -> None:
         ("股权价值", "=B15+B16", "#,##0.00"),
         ("每股价值", f"=B17/{prm['总股本']}", "#,##0.00"),
         ("终值占企业价值", "=B14/B15", "0.0%"),
-        ("隐含退出 EV/EBITDA", f"=IF(利润表!{last_src}13>0,B13/利润表!{last_src}13,\"N/M\")", "0.0\"x\""),
+        ("隐含退出 EV/EBITDA", f"=IF(利润表!{last_src}{r_ebitda}>0,B13/利润表!{last_src}{r_ebitda},\"N/M\")", "0.0\"x\""),
     ]
     for k, (lab, fm, fmt) in enumerate(summ):
         D.cell(12 + k, 1, lab).font = BOLD if k in (3, 5, 6) else BLACK
@@ -556,14 +750,13 @@ def write_xlsx(inp: dict, path: Path) -> None:
         if k == 6:
             c.font = BOLD
 
-    # Optional Exit Multiple Cross-Check side-by-side in D12:E20
     em = dc.get("exit_ebitda_multiple")
     if em is not None:
         D.column_dimensions["D"].width = 26
         D.column_dimensions["E"].width = 14
         em_rows = [
             (12, "退出倍数法交叉验证（EV/EBITDA）", em, "0.0\"x\"", BLUE),
-            (13, "终值（退出倍数法）", f"=利润表!{last_src}13*E12", "#,##0.00", BLACK),
+            (13, "终值（退出倍数法）", f"=利润表!{last_src}{r_ebitda}*E12", "#,##0.00", BLACK),
             (14, "终值现值", f"=E13*{last_d}9", "#,##0.00", BLACK),
             (15, "企业价值（退出倍数法）", "=B12+E14", "#,##0.00", BOLD),
             (16, "股权价值（退出倍数法）", "=E15+B16", "#,##0.00", BOLD),
@@ -595,6 +788,44 @@ def write_xlsx(inp: dict, path: Path) -> None:
                   f"+{last_d}7*(1+{gc})/({wc}-{gc})/(1+{wc})^{last_d}8+B16)/{prm['总股本']}")
             D.cell(24 + i, 2 + j, fm).number_format = "#,##0.0"
 
+    # Optional 财务比率 sheet (when history or segments present)
+    if has_hist or use_segs:
+        R = wb.create_sheet("财务比率")
+        header(R, f"{inp['company']}：关键盈利、回报与现金流比率", include_history=True)
+        ratio_rows = [
+            (3, "收入增速", "0.0%"),
+            (4, "毛利率", "0.0%"),
+            (5, "研发费用率" if granular else "期间费用率", "0.0%"),
+            (6, "EBIT 利润率", "0.0%"),
+            (7, "EBITDA 利润率", "0.0%"),
+            (8, "净利率", "0.0%"),
+            (9, "ROE（净资产收益率）", "0.0%"),
+            (10, "ROIC（投入资本回报率）", "0.0%"),
+            (11, "经营现金流 / 净利润", "0.00"),
+            (12, "FCFF / EBITDA（预测期）", "0.0%"),
+        ]
+        for rr, lab, _ in ratio_rows:
+            R.cell(rr, 1, lab).font = BOLD if rr in (4, 8, 9, 10) else BLACK
+        all_cols = [L(2 + idx) for idx in range(hist_cols)] + [col(t) for t in range(n)]
+        for i_c, cc in enumerate(all_cols):
+            prev_c = all_cols[i_c - 1] if i_c > 0 else None
+            R[f"{cc}3"] = f"=IFERROR(利润表!{cc}{r_rev}/利润表!{prev_c}{r_rev}-1,\"—\")" if prev_c else "—"
+            R[f"{cc}4"] = f"=IFERROR(利润表!{cc}{r_gp}/利润表!{cc}{r_rev},0)"
+            R[f"{cc}5"] = f"=IFERROR(利润表!{cc}{r_rd if granular else r_opex}/利润表!{cc}{r_rev},0)"
+            R[f"{cc}6"] = f"=IFERROR(利润表!{cc}{r_ebit}/利润表!{cc}{r_rev},0)"
+            R[f"{cc}7"] = f"=IFERROR(利润表!{cc}{r_ebitda}/利润表!{cc}{r_rev},0)"
+            R[f"{cc}8"] = f"=IFERROR(利润表!{cc}{r_ni}/利润表!{cc}{r_rev},0)"
+            R[f"{cc}9"] = f"=IFERROR(利润表!{cc}{r_ni}/资产负债表!{cc}11,0)"
+            R[f"{cc}10"] = f"=IFERROR(利润表!{cc}{r_ebit}*(1-IF(利润表!{cc}{r_pbt}>0,利润表!{cc}{r_tax}/利润表!{cc}{r_pbt},0.15))/(资产负债表!{cc}8+资产负债表!{cc}9+资产负债表!{cc}11-资产负债表!{cc}3),0)"
+            R[f"{cc}11"] = f"=IF(利润表!{cc}{r_ni}>0,现金流量表!{cc}6/利润表!{cc}{r_ni},\"N/M\")"
+            if i_c >= hist_cols:
+                dc_c = d_col(i_c - hist_cols)
+                R[f"{cc}12"] = f"=IF(利润表!{cc}{r_ebitda}>0,DCF!{dc_c}7/利润表!{cc}{r_ebitda},\"N/M\")"
+            else:
+                R[f"{cc}12"] = "—"
+            for rr, _, fmt in ratio_rows:
+                R[f"{cc}{rr}"].number_format = fmt
+
     # 6. 检查
     K = wb.create_sheet("检查")
     header(K, "模型检查（应全部为0）", include_history=False)
@@ -617,8 +848,7 @@ def write_xlsx(inp: dict, path: Path) -> None:
 
 # ---------- Excel recalculation & formula audit (Windows Excel COM) ----------
 def recalc_excel(path: Path, expected_per_share: float | None = None) -> dict:
-    """Recalculate workbook formulas via Windows Excel COM, save cached values, and audit for errors."""
-    import subprocess, sys
+    import subprocess
     ps = (
         "$ErrorActionPreference='Stop';"
         f"$p = (Resolve-Path '{path.resolve()}').Path;"
@@ -655,18 +885,15 @@ def recalc_excel(path: Path, expected_per_share: float | None = None) -> dict:
 
 # ---------- Auto-bridge to S1 (model-map.json) and S3 (valuation-inputs.draft.json) ----------
 def emit_bridge(inp: dict, results: dict[str, dict], xlsx_path: Path, support_dir: Path) -> dict[str, str]:
-    """Emit S1 model-map.json and S3 valuation-inputs.draft.json so auto-built models plug into stage_gate."""
     support_dir.mkdir(parents=True, exist_ok=True)
     base = results["中性"]
     dc = inp["dcf"]
     b = inp["base"]
     wb_rel = xlsx_path.name if xlsx_path.parent.resolve() == support_dir.resolve() else str(xlsx_path)
 
-    # Locate shares cell on 假设 sheet dynamically (exact row depends on number of drivers)
     n_drv = len(drivers(inp))
-    # Header uses rows 1..2, switch at row 4, drivers start at row 6, each driver takes 6 rows (1 title + 3 scen + 1 live + 1 blank)
     params_header_row = 6 + n_drv * 6
-    shares_row = params_header_row + 3  # +1 WACC, +2 g, +3 总股本
+    shares_row = params_header_row + 3
 
     model_map = {
         "workbook": wb_rel,
@@ -690,7 +917,6 @@ def emit_bridge(inp: dict, results: dict[str, dict], xlsx_path: Path, support_di
     map_path = support_dir / "model-map.json"
     map_path.write_text(json.dumps(model_map, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # S3 valuation-inputs.draft.json
     cross_checks = []
     if "悲观" in results and "乐观" in results:
         cross_checks.append({
@@ -726,7 +952,7 @@ def emit_bridge(inp: dict, results: dict[str, dict], xlsx_path: Path, support_di
             "key": "dcf",
             "calc": "dcf",
             "label": f"DCF主方法（WACC {w0:.2%}，g {g0:.1%}）",
-            "reason": "基于三张表驱动假设与自由现金流折现模型测算公司长期内在价值（请结合研究底稿补充具体理由）。",
+            "reason": "基于分业务收入拆解、细分期间费用与自由现金流折现模型测算公司长期内在价值（请结合研究底稿补充具体理由）。",
             "model_value": round(base["per_share"], 2),
             "fcf": [round(x, 2) for x in base["fcff"]],
             "periods": base["periods"],
