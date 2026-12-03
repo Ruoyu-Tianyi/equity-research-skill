@@ -1,5 +1,9 @@
 # 更新记录
 
+## v2.17.1 · 2026-12-03 · 真实 A 股全流程实测修订（经营杠杆与资产负债舍入对齐）
+
+- `fetch_financials.py`：当 `consensus.json` 同时包含卖方收入与净利润一致预期时，按盈利预测反推隐含期间费用率（体现高研发/高成长公司放量后的经营杠杆，避免沿用亏损期费用率）；放宽卖方一致预期收入增速上限至 150%；按四舍五入后分项倒挤基期其他负债，彻底消除 0.01 百万元的舍入不平。
+
 ## v2.17.0 · 2026-12-03 · 自动化估值建模（历史取数、CAPM WACC、双终值与流水线桥接）
 
 - 新增 `scripts/fetch_financials.py`：支持 Tushare Pro（按公告日严格截止日过滤）与 `--from-json` 离线模式拉取 3–5 年历史三表并按中国会计准则归一化；计算 OLS/Blume 调整后 Beta 与 CAPM WACC；融合卖方一致预期并线性收敛至稳态增速；输出带 `assumptions_meta`（`fact` / `consensus` / `ai_estimate` / `user_override`）溯源标注的 `model-inputs.json`。

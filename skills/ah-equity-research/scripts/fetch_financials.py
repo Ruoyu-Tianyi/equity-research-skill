@@ -214,6 +214,17 @@ def fetch_from_tushare(ts_code: str, end: str, max_years: int = 5, benchmark: st
         else:
             dividends_est = max(dividends, 0.0)
 
+        # Reconcile rounded balance sheet buckets so Assets == Debt + Minority + Other Liab + Equity exactly
+        cash_r = round(cash, 2)
+        nwc_r = round(nwc, 2)
+        ppe_r = round(ppe, 2)
+        other_assets_r = round(other_assets, 2)
+        total_assets_r = round(cash_r + nwc_r + ppe_r + other_assets_r, 2)
+        debt_r = round(debt, 2)
+        mi_r = round(minority_interest, 2)
+        equity_r = round(equity_parent, 2)
+        other_liabilities_r = round(total_assets_r - debt_r - mi_r - equity_r, 2)
+
         history.append({
             "year": f"{y}A",
             "revenue": round(revenue, 2),
@@ -229,18 +240,18 @@ def fetch_from_tushare(ts_code: str, end: str, max_years: int = 5, benchmark: st
             "tax": round(tax, 2),
             "net_income": round(net_income, 2),
             "net_income_parent": round(net_income_parent, 2),
-            "cash": round(cash, 2),
+            "cash": cash_r,
             "ar": round(ar, 2),
             "inventory": round(inv, 2),
             "ap": round(ap, 2),
-            "nwc": round(nwc, 2),
-            "ppe": round(ppe, 2),
-            "other_assets": round(other_assets, 2),
-            "total_assets": round(total_assets, 2),
-            "debt": round(debt, 2),
-            "minority_interest": round(minority_interest, 2),
-            "other_liabilities": round(other_liabilities, 2),
-            "equity": round(equity_parent, 2),
+            "nwc": nwc_r,
+            "ppe": ppe_r,
+            "other_assets": other_assets_r,
+            "total_assets": total_assets_r,
+            "debt": debt_r,
+            "minority_interest": mi_r,
+            "other_liabilities": other_liabilities_r,
+            "equity": equity_r,
             "equity_total": round(equity_total, 2),
             "cfo": round(cfo, 2),
             "capex": round(capex, 2),
@@ -375,23 +386,36 @@ def seed_model_inputs(raw: dict, forecast_years: int = 5, consensus: dict | None
     r_cash = round(recent("interest_rate_on_cash", 0.015), 4)
     r_debt = round(recent("interest_rate_on_debt", 0.038), 4) if last.get("debt", 0.0) > 0 else 0.0
 
-    # Revenue growth path: blend sell-side consensus if provided, then smoothly fade to g + 2pp (avoids growth cliff)
+    # Revenue growth & consensus-implied operating leverage (opex_ratio):
+    # Blend sell-side consensus for revenue AND net margin when available, then smoothly fade growth to g + 2pp.
     cons_by_yr = (consensus or {}).get("consensus", {}).get("by_year", {}) if consensus else {}
     rev_growth_base: list[float] = []
     rev_sources: list[str] = []
+    opex_base: list[float] = []
+    opex_sources: list[str] = []
     prev_rev = last["revenue"]
     terminal_anchor = g + 0.02
     for idx, y_label in enumerate(years):
         y_key = y_label.rstrip("E")
         c_row = cons_by_yr.get(y_key, {})
         c_rev_yi = (c_row.get("revenue") or {}).get("median")
+        c_np_yi = (c_row.get("net_profit") or {}).get("median")
         if c_rev_yi is not None and prev_rev > 0:
             # consensus.json is in 亿元 -> 百万元 = * 100
             c_rev_mn = float(c_rev_yi) * 100.0
-            gr = _clamp(c_rev_mn / prev_rev - 1.0, -0.30, 0.80)
+            gr = _clamp(c_rev_mn / prev_rev - 1.0, -0.30, 1.50)
             rev_growth_base.append(round(gr, 4))
             rev_sources.append("consensus")
             prev_rev = c_rev_mn
+            if c_np_yi is not None and c_rev_yi > 0:
+                cons_nm = float(c_np_yi) / float(c_rev_yi)
+                implied_ebit_m = cons_nm / (1.0 - hist_tax) if cons_nm > 0 else cons_nm
+                implied_opex = _clamp(hist_gm - hist_da - implied_ebit_m, 0.03, 0.65)
+                opex_base.append(round(implied_opex, 4))
+                opex_sources.append("consensus")
+            else:
+                opex_base.append(round(opex_base[-1] if opex_base else hist_opex, 4))
+                opex_sources.append("ai_estimate")
         else:
             start_g = rev_growth_base[-1] if rev_growth_base else hist_g
             rem = forecast_years - idx
@@ -400,6 +424,8 @@ def seed_model_inputs(raw: dict, forecast_years: int = 5, consensus: dict | None
             rev_growth_base.append(round(gr, 4))
             rev_sources.append("ai_estimate")
             prev_rev = prev_rev * (1.0 + gr)
+            opex_base.append(round(opex_base[-1] if opex_base else hist_opex, 4))
+            opex_sources.append("ai_estimate")
 
     # CapEx converges smoothly toward D&A * 1.15 in terminal year for steady-state reinvestment consistency
     capex_base = [
@@ -411,7 +437,7 @@ def seed_model_inputs(raw: dict, forecast_years: int = 5, consensus: dict | None
         sc = {
             "revenue_growth": [round(x + g_shift, 4) for x in rev_growth_base],
             "gross_margin": [round(_clamp(hist_gm + gm_shift, 0.03, 0.92), 4)] * forecast_years,
-            "opex_ratio": [round(_clamp(hist_opex + opex_shift, 0.01, 0.65), 4)] * forecast_years,
+            "opex_ratio": [round(_clamp(x + opex_shift, 0.02, 0.65), 4) for x in opex_base],
             "da_ratio": [round(hist_da, 4)] * forecast_years,
             "capex_ratio": list(capex_base),
             "tax_rate": [round(hist_tax, 4)] * forecast_years,
@@ -443,7 +469,9 @@ def seed_model_inputs(raw: dict, forecast_years: int = 5, consensus: dict | None
                            "per_year": rev_sources,
                            "detail": "前序年度优先采用卖方一致预期中位数，后续线性收敛至永续增长+2pp"},
         "gross_margin": {"source": "ai_estimate", "detail": f"近3年历史中位数 {hist_gm:.1%}，待结合行业格局复核"},
-        "opex_ratio": {"source": "ai_estimate", "detail": f"近3年历史中位数 {hist_opex:.1%}（已剔除折旧摊销）"},
+        "opex_ratio": {"source": "consensus+ai_estimate" if "consensus" in opex_sources else "ai_estimate",
+                       "per_year": opex_sources,
+                       "detail": "有卖方一致预期净利时按盈利预测反推经营杠杆费用率，后续年度保持稳态" if "consensus" in opex_sources else f"近3年历史中位数 {hist_opex:.1%}（已剔除折旧摊销）"},
         "da_ratio": {"source": "ai_estimate", "detail": f"近3年历史中位数 {hist_da:.1%}"},
         "capex_ratio": {"source": "ai_estimate", "detail": "由历史资本开支强度线性向末年稳态再投资收敛"},
         "working_capital": {"source": "ai_estimate",
